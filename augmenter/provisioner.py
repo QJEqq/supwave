@@ -25,9 +25,11 @@ import secrets
 from asyncio.subprocess import PIPE
 
 import accounts
+import boards_health
 import nodeapi
 import nodes
 import settings
+import watch
 
 STUB = os.getenv("PROVISION_MODE", "stub") == "stub"
 
@@ -52,6 +54,11 @@ CORE_BIN_DIR = "/opt/openflux-node/bin"
 # Визард создаёт доску/док через сеть (внутри у него свой таймаут на метод) — даём
 # чуть больше и режем сами, чтобы провижн не завис навсегда.
 WIZARD_TIMEOUT = int(os.getenv("WIZARD_TIMEOUT", "150"))
+# Сколько аккаунтов пула пробовать под доску одного канала. Аккаунт, которому Доски
+# ответили отказом (403/210) или «нет входа» (201), не берётся под доски, пока слежение
+# (watch.py) не увидит, что его снова пускают, и берётся следующий; потолок — чтобы
+# общая беда не перебрала весь пул за один провижн.
+ACCOUNT_TRIES = max(1, int(os.getenv("POOL_ACCOUNT_TRIES", "3")))
 # Режим экзита на ноде. l3 — нативный стек ядра: быстрее и не теряет пакеты, как
 # gVisor (node-install даёт каналу CAP_NET_RAW и, пока канал жив, режет iptables'ом
 # исходящие RST ядра с адреса ноды — это касается всего адреса). l4 — gVisor в
@@ -368,9 +375,10 @@ def _rekey_cookies(store_b64: str, url: str) -> str:
     return base64.b64encode(json.dumps({url: jar}).encode()).decode()
 
 
-async def _make_doc(method: str, cookies: str, name: str = "") -> str:
+async def _make_doc(method: str, cookies: str, name: str = "") -> tuple[str, str]:
     """Создать boards-доску / volga-док на ОПЕРАТОРСКОМ аккаунте через core
-    --node-wizard и вернуть её URL ("" на ошибке — best-effort, канал без неё).
+    --node-wizard. → (URL, "") или ("", текст ошибки) — best-effort, канал без неё;
+    по тексту ошибки провиженер узнаёт бан аккаунта (boards_health).
 
     method: "createBoard" | "createVolgaDoc". cookies — base64 cookie-store ядра
     (вход оператора), уходит в визард ТОЛЬКО через stdin (не в argv/лог). Что
@@ -379,7 +387,7 @@ async def _make_doc(method: str, cookies: str, name: str = "") -> str:
     params: dict = {"cookies": cookies}
     if name:
         params["name"] = name
-    return await _wizard(method, params, "url")
+    return await _wizard_try(method, params, "url")
 
 
 # Пар комнат Авито на канал (полос: tx + rx). Авито пускает 10 WebSocket-рукопожатий
@@ -402,8 +410,13 @@ async def _make_rooms(typ: str) -> str:
 
 
 async def _wizard(method: str, params: dict, field: str, env: dict | None = None) -> str:
-    """Один запрос к core --node-wizard → значение поля field ответа ("" на ошибке).
-    Секреты (куки) — только в params, через stdin."""
+    """Один запрос к core --node-wizard → значение поля field ответа ("" на ошибке)."""
+    return (await _wizard_try(method, params, field, env))[0]
+
+
+async def _wizard_try(method: str, params: dict, field: str, env: dict | None = None) -> tuple[str, str]:
+    """Один запрос к core --node-wizard → (значение поля field, "") или ("", текст
+    ошибки). Что вышло и почему нет — в лог. Секреты (куки) — только в params, через stdin."""
     req = (json.dumps({"id": 1, "method": method, "params": params}) + "\n").encode()
     proc = await asyncio.create_subprocess_exec(
         CORE_LOCAL, "--node-wizard", stdin=PIPE, stdout=PIPE, stderr=PIPE,
@@ -413,8 +426,9 @@ async def _wizard(method: str, params: dict, field: str, env: dict | None = None
         out, err = await asyncio.wait_for(proc.communicate(req), timeout=WIZARD_TIMEOUT)
     except asyncio.TimeoutError:
         proc.kill()
-        print(f"[provision] {method}: визард не ответил за {WIZARD_TIMEOUT}с", flush=True)
-        return ""
+        why = f"визард не ответил за {WIZARD_TIMEOUT}с"
+        print(f"[provision] {method}: {why}", flush=True)
+        return "", why
     # ответ — одна JSON-строка {"ok":…,"url"|"error":…}; идём с конца, чтобы не
     # споткнуться о возможную лог-строку перед ней.
     for raw in reversed(out.decode(errors="replace").splitlines()):
@@ -428,13 +442,68 @@ async def _wizard(method: str, params: dict, field: str, env: dict | None = None
             got = data[field]
             # список комнат длинный (до 4 КБ) — в лог хватит начала
             print(f"[provision] {method}: {got if field == 'url' else got[:16] + f'… ({len(got)} симв.)'}", flush=True)
-            return got
-        print(f"[provision] {method}: не вышло — {data.get('error') or raw.strip()}", flush=True)
-        return ""
+            return got, ""
+        why = str(data.get("error") or raw.strip())
+        print(f"[provision] {method}: не вышло — {why}", flush=True)
+        return "", why
     # ни одной JSON-строки: визард упал / не тот бинарь — покажем хвост stderr
     tail = " | ".join(err.decode(errors="replace").strip().splitlines()[-3:]) or "—"
-    print(f"[provision] {method}: визард не ответил JSON (код {proc.returncode}); stderr: {tail}", flush=True)
-    return ""
+    why = f"визард не ответил JSON (код {proc.returncode}); stderr: {tail}"
+    print(f"[provision] {method}: {why}", flush=True)
+    return "", why
+
+
+async def _account_for_channel(want) -> tuple[accounts.Account | None, str]:
+    """Аккаунт пула под доску и документ канала — и сама доска, если она выбрана.
+
+    pick() резервирует самый ненагруженный аккаунт, которому Доски сейчас не отказывают
+    (это пишут сам провижн и слежение watch.py). Если Доски всё же ответили по его кукам
+    отказом (403/210) или «нет входа» (201), это записывается в пул — под доски аккаунт
+    не берётся, пока слежение не увидит, что его снова пускают, — и берётся следующий,
+    до ACCOUNT_TRIES аккаунтов на канал. 403 и без входа — отказ адресу панели, а не
+    аккаунту: аккаунты не трогаем. Остальные сбои (сеть, таймаут, капча, «гостей не
+    пускает») аккаунт не трогают: как и раньше, канал заводится без доски, а документ — на
+    этом же аккаунте. Доски не вышло, а документ нужен — он заводится на аккаунте, в
+    котором есть вход (отказ Досок Документам не мешает). Аккаунта нет вовсе → (None, ""),
+    и провижн берёт общие доску/док из env.
+    → (аккаунт или None, URL доски или "")."""
+    tried = 0
+    while "boards" in want and tried < ACCOUNT_TRIES:
+        acc = accounts.pick(need_boards=True)
+        if acc is None:
+            break
+        tried += 1
+        board_url, error = await _make_doc("createBoard", acc.cookies)
+        if board_url:
+            accounts.set_boards_state(acc.id, boards_health.OK)
+            watch.board_created(board_url, acc.id)
+            return acc, board_url
+        why = boards_health.verdict_from_wizard(error)
+        if why is None:
+            return acc, ""  # сбой не про аккаунт: канал без доски, документ — на нём же
+        if why == boards_health.REFUSED and await asyncio.to_thread(boards_health.address_ok) is False:
+            print("[provision] Доски отвечают 403 и без входа: похоже, отказывают адресу панели, а не "
+                  "аккаунту — аккаунты не трогаю, канал без доски", flush=True)
+            return acc, ""
+        accounts.release(acc.id)
+        accounts.set_boards_state(acc.id, why)
+        print(f"[provision] аккаунт #{acc.id} «{acc.label or '—'}»: {boards_health.REASON[why]} — под доски "
+              "не беру, пока проверка не увидит, что пускают", flush=True)
+    if "boards" in want:
+        if not tried:
+            what = "под доску годных аккаунтов нет"
+        elif tried < ACCOUNT_TRIES:
+            what = f"Доски отказали аккаунтам: {tried}, других годных под доску нет"
+        else:
+            what = f"Доски отказали подряд аккаунтам: {tried}"
+        print(f"[provision] {what} — что с пулом, видно во вкладке «Пул»", flush=True)
+    acc = accounts.pick(need_boards=False) if "vyandex" in want else None
+    if acc is not None:
+        if "boards" in want:
+            print(f"[provision] канал без доски, документ — на аккаунте #{acc.id} «{acc.label or '—'}»", flush=True)
+        return acc, ""
+    print("[provision] в пуле нет годного аккаунта — беру общие доску/док из env (если заданы)", flush=True)
+    return None, ""
 
 
 async def _make_link(name: str, key: str, host: str, port: int, transports: list | None = None,
@@ -551,24 +620,21 @@ async def _provision_real(short_uuid: str) -> str:
 
     # 2) Носители канала — что выбрано в морде (want); direct добавят агент /
     #    node-install.sh и oflink сами. Доску и док создаём на самом ненагруженном
-    #    healthy-аккаунте пула (создание требует вход; аккаунт берём, только если
-    #    выбран носитель Яндекса). Пул пуст → общие доска/док из env. Комнаты
-    #    cups.online и Авито — анонимно, визардом ядра. Best-effort: что не
+    #    годном аккаунте пула (создание требует вход; аккаунт берём, только если
+    #    выбран носитель Яндекса); если Доски ему отказали, канал идёт на следующий,
+    #    а отказ записывается в пул (_account_for_channel). Пул пуст → общие доска/док из env.
+    #    Комнаты cups.online и Авито — анонимно, визардом ядра. Best-effort: что не
     #    создалось — в канал не идёт.
     transports: list = []
     cookies = ""
     acc = None
     if "boards" in want or "vyandex" in want:
-        acc = accounts.pick()
-        if acc is None:
-            print("[provision] пул аккаунтов пуст (или все на потолке / нездоровы) — доску и волгу не создаю, беру env", flush=True)
-        else:
-            if "boards" in want:
-                board_url = await _make_doc("createBoard", acc.cookies)
-                if _doc_ok("boards", board_url):
-                    transports.append({"type": "boards", "url": board_url})
+        acc, board_url = await _account_for_channel(want)
+        if acc is not None:
+            if "boards" in want and _doc_ok("boards", board_url):
+                transports.append({"type": "boards", "url": board_url})
             if "vyandex" in want:
-                volga_url = _volga_url(await _make_doc("createVolgaDoc", acc.cookies))
+                volga_url = _volga_url((await _make_doc("createVolgaDoc", acc.cookies))[0])
                 if _doc_ok("vyandex", volga_url):
                     transports.append({"type": "vyandex", "url": volga_url})
                     # куки нужны только volga-экзиту (входит по URL дока); boards — гостем

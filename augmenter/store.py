@@ -7,11 +7,15 @@
 """
 from __future__ import annotations
 
+import base64
+import json
 import os
 import sqlite3
 import threading
+import zlib
 
 _DB = os.getenv("STORE_PATH", "/data/links.db")
+LINK_PREFIX = "openflux://v1/"
 _lock = threading.Lock()
 
 _conn = sqlite3.connect(_DB, check_same_thread=False)
@@ -45,3 +49,22 @@ def keys() -> set[str]:
     with _lock:
         rows = _conn.execute("SELECT short_uuid FROM links").fetchall()
     return {r[0] for r in rows}
+
+
+def items() -> list[tuple[str, str]]:
+    """Все каналы одним запросом: [(shortUuid, ссылка)]."""
+    with _lock:
+        return [(r[0], r[1]) for r in _conn.execute("SELECT short_uuid, link FROM links ORDER BY short_uuid")]
+
+
+def link_cfg(link: str | None) -> dict | None:
+    """JSON конфига openflux-ссылки: openflux://v1/ + base64url(raw DEFLATE(JSON)), в нём
+    name, key, transports [{type, url}] и т.д. None — не openflux://v1/ или не разобралось."""
+    if not link or not link.startswith(LINK_PREFIX):
+        return None
+    body = link[len(LINK_PREFIX):]
+    try:
+        cfg = json.loads(zlib.decompress(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)), -15))
+    except (ValueError, zlib.error):
+        return None
+    return cfg if isinstance(cfg, dict) else None

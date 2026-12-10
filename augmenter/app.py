@@ -39,6 +39,7 @@ import reconcile
 import remnawave
 import settings
 import store
+import watch
 
 journal.install()  # хвост наших строк журнала — для веб-морды (/admin/log)
 
@@ -72,9 +73,13 @@ _MAX_BODY = 1 << 20  # странице подписки нечего прини
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = asyncio.create_task(reconcile.loop())  # сверка в фоне (no-op при RECONCILE_MODE=off)
+    tasks = [
+        asyncio.create_task(reconcile.loop()),  # сверка в фоне (no-op при RECONCILE_MODE=off)
+        asyncio.create_task(watch.loop()),  # слежение за Досками (no-op при WATCH_INTERVAL=0)
+    ]
     yield
-    task.cancel()
+    for task in tasks:
+        task.cancel()
 
 
 # Без /docs, /redoc и /openapi.json: домен подписки публичный, а схема API выдавала
@@ -150,7 +155,10 @@ async def admin_list(request: Request):
         "stats": accounts.stats(),
         "accounts": [
             {"id": a.id, "label": a.label, "active_docs": a.active_docs,
-             "created_docs": a.created_docs, "healthy": a.healthy, "last_used": a.last_used}
+             "created_docs": a.created_docs, "healthy": a.healthy, "last_used": a.last_used,
+             # что Доски отвечают аккаунту (ok / refused / signed_out, "" — не спрашивали)
+             "boards_state": a.boards_state, "boards_since": a.boards_since,
+             "boards_checked": a.boards_checked}
             for a in accounts.all()
         ],
     }
@@ -321,6 +329,7 @@ async def admin_summary(request: Request):
         "node_image": nodes.NODE_IMAGE, "panel_ip": nodes.PANEL_IP,
         "squads": settings.squads(), "link_name": settings.link_name(), "ua_markers": settings.ua_markers(),
         "pool": accounts.stats(), "pool_max_docs": accounts.MAX_DOCS_PER_ACCOUNT,
+        "watch": watch.summary(),
         "nodes": len(nodes.all()), "channels": len(store.keys()),
         "core": (await asyncio.to_thread(provisioner.core_sha))[:12],
     }
@@ -342,10 +351,12 @@ async def admin_channels(request: Request):
 
     live = dict(await asyncio.gather(*(on_node(n) for n in node_by_id.values())))
     own = settings.channel_overrides()
+    watched = watch.boards()
     rows = []
     # пересоздаваемый на миг пропадает из склада — показываем его всё равно (busy)
     for su in sorted(store.keys() | _REPROVISIONING):
         ch = provisioner._channel(su)
+        link = store.get(su)
         nid, aid = nodes.bound(su), accounts.bound_acc(su)
         node, acc = node_by_id.get(nid), acc_by_id.get(aid)
         st, state = None, None
@@ -367,7 +378,9 @@ async def admin_channels(request: Request):
             "stats": (st or {}).get("stats"), "signin": (st or {}).get("signin") or [],
             "cpu": (st or {}).get("cpu"), "rss": (st or {}).get("rss"), "since": (st or {}).get("since"),
             # носители: что в ссылке канала сейчас, что выбрано ему в морде (None — по умолчанию)
-            "carriers": _link_carriers(store.get(su)), "own_carriers": own.get(su),
+            "carriers": _link_carriers(link), "own_carriers": own.get(su),
+            # доска канала глазами слежения: {hash, state, since, checked, created}; None — доски нет
+            "board": watch.channel_board(link, watched),
         })
     return {"channels": rows, "default_carriers": settings.carriers()["carriers"]}
 
@@ -472,6 +485,18 @@ async def admin_reconcile(request: Request):
     if reconcile.LOCK.locked():
         return {"ok": True, "busy": True}
     _spawn(reconcile.reconcile_once(), "сверка")
+    return {"ok": True, "started": True}
+
+
+@app.post(ADMIN_PREFIX + "/watch/run")
+async def admin_watch_run(request: Request):
+    """Проверить доски каналов и все аккаунты пула сейчас, не дожидаясь расписания
+    (работает и при WATCH_INTERVAL=0). Итог — в журнале и в /summary (watch)."""
+    if not _admin_ok(request):
+        return Response(status_code=404)
+    if watch.LOCK.locked():
+        return {"ok": True, "busy": True}
+    _spawn(watch.run_once(full=True), "проверка Досок")
     return {"ok": True, "started": True}
 
 
@@ -660,7 +685,9 @@ async def _read_body(request: Request) -> bytes | None:
     return b"".join(chunks)
 
 
-_LINK_PREFIX = "openflux://v1/"
+_LINK_PREFIX = store.LINK_PREFIX
+# разбор ссылки живёт в store: он нужен и слежению (watch.py)
+_link_cfg = store.link_cfg
 
 
 def _rename_link(link: str, name: str) -> str:
@@ -676,18 +703,6 @@ def _rename_link(link: str, name: str) -> str:
     z = zlib.compressobj(9, zlib.DEFLATED, -15)
     packed = z.compress(json.dumps(cfg, ensure_ascii=False, separators=(",", ":")).encode()) + z.flush()
     return _LINK_PREFIX + base64.urlsafe_b64encode(packed).decode().rstrip("=")
-
-
-def _link_cfg(link: str | None) -> dict | None:
-    """JSON конфига openflux-ссылки; None — не openflux://v1/ или не разобралось."""
-    if not link or not link.startswith(_LINK_PREFIX):
-        return None
-    body = link[len(_LINK_PREFIX):]
-    try:
-        cfg = json.loads(zlib.decompress(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)), -15))
-    except (ValueError, zlib.error):
-        return None
-    return cfg if isinstance(cfg, dict) else None
 
 
 def _link_carriers(link: str | None) -> list[str] | None:

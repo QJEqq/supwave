@@ -396,6 +396,20 @@ function ago(ts) {
   return new Date(ts * 1000).toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
 function hhmmss(ts) { return new Date(ts * 1000).toLocaleTimeString('ru-RU', { hour12: false }); }
+// «15:22» — сегодня, «9 дек. 15:22» — раньше
+function at(ts) {
+  const d = new Date(ts * 1000);
+  const t = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+  return d.toDateString() === new Date().toDateString() ? t : d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }) + ' ' + t;
+}
+// длительность: «40 с», «11 мин», «3 ч 5 мин», «2 сут 4 ч»
+function dur(s) {
+  s = Math.max(0, Math.round(s));
+  if (s < 90) return s + ' с';
+  if (s < 7200) return Math.round(s / 60) + ' мин';
+  if (s < 172800) return Math.floor(s / 3600) + ' ч ' + Math.floor(s % 3600 / 60) + ' мин';
+  return Math.floor(s / 86400) + ' сут ' + Math.floor(s % 86400 / 3600) + ' ч';
+}
 let toastTimer = 0;
 function toast(msg, kind) {
   const t = $('#toast');
@@ -491,6 +505,41 @@ function reconcileSub(r) {
   if (r.mode !== 'off') parts.push('каждые ' + Math.round(r.interval / 60) + ' мин');
   return parts;
 }
+// Плитка слежения (watch.py): что Доски отвечают гостю про доски каналов.
+function watchTile(w) {
+  const b = w.boards || {};
+  const total = Object.values(b).reduce((x, y) => x + y, 0);
+  const btn = el('button', { class: 'btn small', type: 'button', disabled: w.running }, w.running ? 'Проверка идёт…' : 'Проверить сейчас');
+  btn.addEventListener('click', watchNow);
+  const every = (s) => (s % 3600 === 0 ? s / 3600 + ' ч' : Math.round(s / 60) + ' мин');
+  const when = [w.running ? 'идёт сейчас…' : w.finished ? 'проверено ' + ago(w.finished) : 'ещё не проверялись'];
+  if (!w.interval) when.push('само не следит (WATCH_INTERVAL=0)');
+  else when.push('доски — раз в ' + every(w.interval),
+    w.account_interval ? 'аккаунты — раз в ' + every(w.account_interval) : 'аккаунты — кнопкой и когда удалена их доска');
+  const bad = [];
+  if (b.deleted) bad.push(status('critical', 'удалены: ' + b.deleted, 'Яндекс удалил доски (код 250) — каналы на них не работают, их надо пересоздать'));
+  if (b.closed) bad.push(status('warning', 'не пускают гостей: ' + b.closed));
+  if (b.unknown) bad.push(status('muted', 'не проверялись: ' + b.unknown, 'доски из ссылок каналов, о которых слежение Доски ещё не спрашивало'));
+  if (w.last && w.last.unknown) bad.push(status('warning', 'без ответа: ' + w.last.unknown, 'Доски не ответили на часть запросов — подробности в журнале'));
+  return tile('Доски каналов', total ? (b.open || 0) + ' из ' + total : '—',
+    el('div', { class: 'sub' }, total ? 'пускают гостей' : 'досок в каналах нет'),
+    bad.length ? el('div', { class: 'sub' }, bad) : '',
+    el('div', { class: 'sub' }, when.map((p) => el('span', {}, p))),
+    w.error ? el('div', { class: 'sub' }, status('critical', w.error)) : '',
+    btn);
+}
+async function watchNow() {
+  try {
+    const r = await call('POST', BASE + '/watch/run');
+    toast(r.busy ? 'Проверка уже идёт' : 'Проверяю доски и аккаунты — смены пишутся в журнал', 'good');
+    for (let i = 0; i < 100; i++) {
+      await new Promise((res) => setTimeout(res, 3000));
+      await loadSummary();
+      if (!(S.summary.watch || {}).running) break;
+    }
+    await refresh();
+  } catch (e) { fail(e); }
+}
 function renderTop() {
   const s = S.summary;
   if (!s) return;
@@ -517,10 +566,14 @@ function renderTop() {
       el('div', { class: 'sub' }, !S.nodes ? '' : !nodes.length ? 'нод нет'
         : ['online', 'processing', 'offline'].filter((k) => byStatus[k]).map((k) => s3(k, null, byStatus[k] + ' ' + k)))),
     tile('Каналы', String(s.channels), el('div', { class: 'sub' }, s.channels ? 'по одному на юзера' : 'заведутся на сверке')),
-    tile('Пул аккаунтов', s.pool.healthy + ' из ' + s.pool.total,
+    tile('Пул аккаунтов', s.pool.usable + ' из ' + s.pool.total,
       el('div', { class: 'meter' + (pct >= 90 ? ' crit' : pct >= 70 ? ' warn' : ''), role: 'meter', 'aria-label': 'Занято мест под каналы',
         'aria-valuemin': '0', 'aria-valuemax': String(seats), 'aria-valuenow': String(used) }, el('span', { style: 'width:' + pct + '%' })),
-      el('div', { class: 'sub' }, 'каналов на аккаунтах: ' + used + ' из ' + seats)),
+      el('div', { class: 'sub' }, 'каналов на аккаунтах: ' + used + ' из ' + seats),
+      s.pool.refused || s.pool.signed_out ? el('div', { class: 'sub' },
+        s.pool.refused ? status('critical', 'Доски отказывают: ' + s.pool.refused, 'HTTP 403, код 210 — так выглядит бан; под новые доски такие аккаунты не берутся') : '',
+        s.pool.signed_out ? status('warning', 'нет входа: ' + s.pool.signed_out, 'код 201 — перезалей куки') : '') : ''),
+    watchTile(s.watch || {}),
     tile('Сверка', r.mode === 'off' ? 'выключена' : r.mode === 'dryrun' ? 'проба' : 'включена',
       el('div', { class: 'sub' }, reconcileSub(r).map((p) => el('span', {}, p))),
       r.error ? el('div', { class: 'sub' }, status('critical', r.error)) : r.note ? el('div', { class: 'sub' }, status('warning', r.note)) : '',
@@ -709,12 +762,12 @@ async function showLog(c) {
 function renderChannels() {
   const box = $('#tab-channels');
   const head = el('div', { class: 'bar' }, el('h2', {}, 'Каналы'), el('span', { class: 'muted' }, S.channels ? S.channels.length + ' шт.' : ''));
-  const hint = el('p', { class: 'hint' }, 'Канал заводится сам на сверке каждому юзеру из нужного сквада. Снять доступ — в Remnawave (отключить, дать истечь или убрать из сквада): {{BRAND}} снимет канал на ближайшей сверке.');
+  const hint = el('p', { class: 'hint' }, 'Канал заводится сам на сверке каждому юзеру из нужного сквада. Снять доступ — в Remnawave (отключить, дать истечь или убрать из сквада): {{BRAND}} снимет канал на ближайшей сверке. «Доска» — пускает ли доска канала гостей (так в неё входит ядро); «удалена» — Яндекс удалил её, обычно вместе с баном аккаунта: канал на ней не работает, пересоздай его.');
   if (!S.channels) { box.replaceChildren(head, hint, el('p', { class: 'muted' }, 'Загружаю…')); return; }
   const body = !S.channels.length
     ? el('div', { class: 'empty' }, 'Каналов пока нет.')
     : el('div', { class: 'tablewrap' }, el('table', {},
-        el('thead', {}, el('tr', {}, ['Юзер (shortUuid)', 'Канал', 'Нода', 'Аккаунт', 'Носители', 'Состояние', 'Носитель', 'Трафик', 'Клиент', 'Вход', 'Ядро', ''].map((t) => el('th', { scope: 'col' }, t)))),
+        el('thead', {}, el('tr', {}, ['Юзер (shortUuid)', 'Канал', 'Нода', 'Аккаунт', 'Носители', 'Доска', 'Состояние', 'Носитель', 'Трафик', 'Клиент', 'Вход', 'Ядро', ''].map((t) => el('th', { scope: 'col' }, t)))),
         el('tbody', {}, S.channels.map((c) => {
           const link = el('button', { class: 'btn small', type: 'button' }, 'ссылка');
           link.addEventListener('click', async () => {
@@ -730,6 +783,7 @@ function renderChannels() {
             el('td', {}, c.node ? pill(c.node, 'c3') : pill('—', 'muted')),
             el('td', {}, c.account ? pill(c.account, 'c4') : pill('общий из env', 'muted')),
             el('td', {}, carriersCell(c, busy)),
+            el('td', {}, boardCell(c)),
             el('td', {}, stateCell(c)),
             el('td', {}, carrierCell(c)),
             el('td', {}, trafficCell(c)),
@@ -739,6 +793,29 @@ function renderChannels() {
             el('td', { class: 'actions' }, el('div', { class: 'acts' }, log, link, redo)));
         }))));
   box.replaceChildren(head, hint, body);
+}
+// Доска канала глазами слежения (watch.py): что Доски отвечают гостю про неё.
+function boardCell(c) {
+  const b = c.board;
+  if (!b) return pill('—', 'muted', 'доски в канале нет');
+  const h = 'Доска ' + b.hash.slice(0, 8) + '…';
+  const made = b.created ? 'создана ' + at(b.created) : 'создана до слежения';
+  const seen = b.checked ? 'проверено ' + ago(b.checked) : '';
+  if (!b.state) return pill('не проверялась', 'muted', h + ': слежение ещё не спрашивало о ней Доски');
+  if (b.state === 'deleted') {
+    return el('span', { class: 'cellrow' },
+      s3('offline', h + ' удалена Яндексом (код 250) — обычно вместе с баном аккаунта. Канал на ней не работает: пересоздай его.\n' +
+        made + ' · удаление замечено ' + at(b.since), 'удалена'),
+      el('span', { class: 'small' }, b.created ? 'прожила не дольше ' + dur(b.since - b.created) : 'замечено ' + at(b.since)));
+  }
+  if (b.state === 'closed') {
+    return el('span', { class: 'cellrow' },
+      s3('processing', h + ' есть, но гостей не пускает — ядро в неё не войдёт.\n' + made + (seen ? ' · ' + seen : ''), 'закрыта'),
+      el('span', { class: 'small' }, 'с ' + at(b.since)));
+  }
+  return el('span', { class: 'cellrow' },
+    s3('online', h + ' пускает гостей.\n' + made + (seen ? ' · ' + seen : ''), 'жива'),
+    el('span', { class: 'small' }, b.created ? 'живёт ' + dur(Date.now() / 1000 - b.created) : seen));
 }
 async function reprovision(c) {
   const ok = await confirmBox('Пересоздать канал ' + c.short_uuid + '?',
@@ -834,17 +911,30 @@ function editCarriers(c) {
 }
 
 // ---- пул ---------------------------------------------------------------------
+// Что Доски отвечают аккаунту (пишут провижн и слежение): [статус, подпись, пояснение].
+const ACC_BOARDS = {
+  ok: ['online', 'вход ок', 'Доски пускают аккаунт: под новые доски он берётся'],
+  refused: ['offline', 'отказ 403', 'Доски отказывают аккаунту (HTTP 403, код 210) — так выглядит бан. Под новые доски он не берётся, пока проверка не увидит, что его снова пускают'],
+  signed_out: ['offline', 'нет входа', 'Доски не видят в куках вход (код 201): сессия протухла. Перезалей куки — удали аккаунт и добавь заново'],
+};
+function accBoardsCell(a) {
+  const v = ACC_BOARDS[a.boards_state];
+  if (!v) return pill('не проверялся', 'muted', 'Доски об этом аккаунте ещё не спрашивали — спросит проверка или первая доска на нём');
+  return el('span', { class: 'cellrow' },
+    s3(v[0], v[2] + '\nпроверено ' + ago(a.boards_checked), v[1]),
+    el('span', { class: 'small' }, 'с ' + at(a.boards_since)));
+}
 function renderPool() {
   const box = $('#tab-pool');
   const max = S.summary ? S.summary.pool_max_docs : '?';
   const head = el('div', { class: 'bar' }, el('h2', {}, 'Пул аккаунтов Яндекса'), el('span', { class: 'grow' }),
     el('button', { class: 'btn primary', type: 'button', onclick: addAccountForm }, '+ Добавить аккаунт'));
-  const hint = el('p', { class: 'hint' }, 'По кукам оператора для каждого канала создаются своя доска и свой документ. До ' + max + ' каналов на аккаунт; «прижат» — Яндекс начал отказывать (капча, бан), новых каналов на нём не заводится.');
+  const hint = el('p', { class: 'hint' }, 'По кукам оператора для каждого канала создаются своя доска и свой документ. До ' + max + ' каналов на аккаунт; «прижат» — Яндекс начал отказывать (капча, бан), новых каналов на нём не заводится. «Доски» — что Доски отвечают аккаунту при создании доски и при проверке: если отказывают (HTTP 403, код 210 — так выглядит бан) или не видят вход (код 201), под новые доски он не берётся, канал заводится на следующем, а сам аккаунт вернётся, когда Доски снова пустят.');
   if (!S.accounts) { box.replaceChildren(head, hint, el('p', { class: 'muted' }, 'Загружаю…')); return; }
   const body = !S.accounts.length
     ? el('div', { class: 'empty' }, 'Пул пуст — каналы заводятся на общих доске и документе из env (если они заданы).')
     : el('div', { class: 'tablewrap' }, el('table', {},
-        el('thead', {}, el('tr', {}, ['Аккаунт', 'Состояние', 'Каналов', 'Заведено всего', 'Последний раз', ''].map((t) => el('th', { scope: 'col' }, t)))),
+        el('thead', {}, el('tr', {}, ['Аккаунт', 'Состояние', 'Доски', 'Каналов', 'Заведено всего', 'Последний раз', ''].map((t) => el('th', { scope: 'col' }, t)))),
         el('tbody', {}, S.accounts.map((a) => {
           const acts = [];
           if (!a.healthy) acts.push(el('button', { class: 'btn small', type: 'button', onclick: () => healAccount(a) }, 'вернуть в ротацию'));
@@ -852,6 +942,7 @@ function renderPool() {
           return el('tr', {},
             el('td', {}, el('span', { class: 'cellrow' }, pill(a.label || '#' + a.id, 'c4'), el('span', { class: 'small' }, '#' + a.id))),
             el('td', {}, a.healthy ? s3('online', 'новые каналы заводятся на нём', 'в ротации') : s3('offline', 'Яндекс начал отказывать (капча, бан): новых каналов на нём нет', 'прижат')),
+            el('td', {}, accBoardsCell(a)),
             el('td', {}, pill(a.active_docs + ' из ' + max, 'c1')),
             el('td', {}, pill(String(a.created_docs), 'c2')),
             el('td', {}, pill(ago(a.last_used), 'c6')),
