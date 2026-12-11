@@ -1,8 +1,8 @@
 """Настройки, которые меняются из веб-морды (без правки .env и пересборки): кому
 положен openflux (сквады Remnawave), имя openflux-ссылки в подписке, клиенты
-(метки User-Agent), которым её дописывать, и носители каналов (по умолчанию и свои
-у отдельного канала). Лежат в той же SQLite, что и склад (/data/links.db). Пока в
-морде не заданы — берутся из .env.
+(метки User-Agent), которым её дописывать, носители каналов (по умолчанию и свои
+у отдельного канала) и ручки Досок. Лежат в той же SQLite, что и склад
+(/data/links.db). Пока в морде не заданы — берутся из .env.
 """
 from __future__ import annotations
 
@@ -43,6 +43,22 @@ def clean_carriers(raw) -> list[str]:
 # доска + волга, как было до cups и Авито).
 ENV_CARRIERS = clean_carriers(c.strip() for c in os.getenv("OPENFLUX_CARRIERS", "boards,vyandex").split(",")) \
     or ["boards", "vyandex"]
+
+
+def _env_sec(name: str, default: int) -> int:
+    try:
+        return max(0, int(os.getenv(name) or default))
+    except ValueError:
+        print(f"[settings] {name} — не число, беру {default}", flush=True)
+        return default
+
+
+# Ручки Досок, секунды: пауза между досками на одном аккаунте (accounts.py) и как часто
+# слежение (watch.py) проверяет доски каналов и аккаунты пула (0 — само не проверяет).
+KNOBS = {"board_gap": ("POOL_BOARD_GAP", 1800),
+         "watch_interval": ("WATCH_INTERVAL", 600),
+         "watch_account_interval": ("WATCH_ACCOUNT_INTERVAL", 3600)}
+ENV_KNOBS = {name: _env_sec(env, default) for name, (env, default) in KNOBS.items()}
 
 
 def _get(key: str):
@@ -97,6 +113,31 @@ def ua_markers() -> list[str]:
 
 def set_ua_markers(markers: list[str]) -> None:
     _put("ua_markers", markers)
+
+
+def _knob_ok(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def knob(name: str) -> int:
+    """Ручка Досок (секунды, см. KNOBS): из морды, иначе из .env."""
+    v = _get(name)
+    return v if _knob_ok(v) else ENV_KNOBS[name]
+
+
+def knobs() -> dict:
+    """Все ручки: {имя: {"value": с, "env": с из .env, "from": panel | env}}."""
+    out = {}
+    for name in KNOBS:
+        v = _get(name)
+        out[name] = {"value": knob(name), "env": ENV_KNOBS[name], "from": "panel" if _knob_ok(v) else "env"}
+    return out
+
+
+def set_knob(name: str, sec: int) -> None:
+    if name not in KNOBS:
+        raise KeyError(name)
+    _put(name, int(sec))
 
 
 def carriers() -> dict:

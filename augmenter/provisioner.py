@@ -453,6 +453,31 @@ async def _wizard_try(method: str, params: dict, field: str, env: dict | None = 
     return "", why
 
 
+def pause_text(wait: int) -> str:
+    """Почему канал с доской ждёт — для журнала и морды."""
+    return (f"все годные аккаунты пула на паузе между досками, ближайший освободится "
+            f"через {max(1, -(-int(wait) // 60))} мин")
+
+
+class Deferred(Exception):
+    """Канал с доской пока не заводится: годные аккаунты в пуле есть, но все на паузе между
+    досками (accounts.board_gap()). Ничего не создано — канал заведёт сверка после паузы, а
+    не без доски (доску в уже заведённый канал сверка не добавляет)."""
+
+    def __init__(self, wait: int):
+        self.wait = int(wait)
+        super().__init__(pause_text(self.wait))
+
+
+def board_wait(short_uuid: str, want: list | None = None) -> int:
+    """Сколько секунд канал с такими носителями (по умолчанию — его из морды) ждал бы аккаунт
+    под доску. 0 — не ждёт: доска не нужна, провижн-заглушка, пауза выключена, свободный
+    аккаунт есть или годных под доску нет вовсе (тогда канал идёт без доски, как раньше)."""
+    if STUB or "boards" not in (settings.carriers_for(short_uuid) if want is None else want):
+        return 0
+    return accounts.board_wait() or 0
+
+
 async def _account_for_channel(want) -> tuple[accounts.Account | None, str]:
     """Аккаунт пула под доску и документ канала — и сама доска, если она выбрана.
 
@@ -465,12 +490,15 @@ async def _account_for_channel(want) -> tuple[accounts.Account | None, str]:
     пускает») аккаунт не трогают: как и раньше, канал заводится без доски, а документ — на
     этом же аккаунте. Доски не вышло, а документ нужен — он заводится на аккаунте, в
     котором есть вход (отказ Досок Документам не мешает). Аккаунта нет вовсе → (None, ""),
-    и провижн берёт общие доску/док из env.
+    и провижн берёт общие доску/док из env. Годные под доску есть, но все на паузе между
+    досками (в том числе после отказа предыдущего) → Deferred: канал подождёт.
     → (аккаунт или None, URL доски или "")."""
     tried = 0
     while "boards" in want and tried < ACCOUNT_TRIES:
         acc = accounts.pick(need_boards=True)
         if acc is None:
+            if (wait := accounts.board_wait()):
+                raise Deferred(wait)
             break
         tried += 1
         board_url, error = await _make_doc("createBoard", acc.cookies)
@@ -596,6 +624,10 @@ async def _provision_real(short_uuid: str) -> str:
     key = secrets.token_hex(32)
     prios = _priorities()  # кривой OPENFLUX_PRIORITIES — падаем сразу, ничего не создав
     want = settings.carriers_for(short_uuid)  # носители из морды: свои у канала или по умолчанию
+    # Нужна доска, а все годные аккаунты на паузе между досками — ничего не создаём и ноду не
+    # трогаем: канал заведёт сверка после паузы.
+    if (wait := board_wait(short_uuid, want)):
+        raise Deferred(wait)
 
     # 1) Нода — ДО того, как создавать доску и док на аккаунте оператора (reconcile
     #    повторяет заход каждые RECONCILE_INTERVAL, и каждый провал на ноде оставлял

@@ -4,9 +4,9 @@
 с одной почтой продержался ~11 минут). Ядро на ноде об этом не сообщает — бесконечно
 переподключается к удалённой доске, — и канал в морде выглядел живым. Слежение спрашивает
 у Досок с адреса панели:
-- раз в WATCH_INTERVAL — про каждую доску из ссылок каналов, без входа, как гость
+- раз в interval() — про каждую доску из ссылок каналов, без входа, как гость
   (boards_health.guest_check): пускает гостей / не пускает / удалена;
-- раз в WATCH_ACCOUNT_INTERVAL и сразу, как удалена доска аккаунта, — про аккаунты пула,
+- раз в account_interval() и сразу, как удалена доска аккаунта, — про аккаунты пула,
   по их кукам (init-csrf): вход ок / отказ 403-210 / нет входа 201. Реже, чем доски: это
   запрос от имени владельца, а пока ищем, за что банят, лишняя активность аккаунта — помеха.
 Смены пишет в журнал ([watch]; у удалённой доски — сколько она прожила), а состояние
@@ -16,8 +16,9 @@
 Запросы идут по одному, с паузой GAP: по два на доску (страница + гостевой токен) и по
 одному на аккаунт. Удалённая доска больше не проверяется — не воскресает. Точный момент
 удаления — в журнале ядра канала на ноде: «Presentation deleted» (код 213).
-WATCH_INTERVAL=0 — фоновое слежение выключено; кнопка «Проверить сейчас» в морде
-проверяет всё сразу.
+Оба интервала — ручки Досок в «Настройках» (пока там не заданы — WATCH_INTERVAL и
+WATCH_ACCOUNT_INTERVAL из .env), меняются без перезапуска. Интервал досок 0 — фоновое
+слежение выключено; кнопка «Проверить сейчас» в морде проверяет всё сразу.
 """
 from __future__ import annotations
 
@@ -31,21 +32,23 @@ import time
 
 import accounts
 import boards_health as bh
+import settings
 import store
 
 
-def _env_int(name: str, default: int) -> int:
-    try:
-        return max(0, int(os.getenv(name) or default))
-    except ValueError:
-        print(f"[watch] {name} — не число, беру {default}", flush=True)
-        return default
+def interval() -> int:
+    """Как часто само проверять доски каналов, с (0 — фон выключен)."""
+    return settings.knob("watch_interval")
 
 
-INTERVAL = _env_int("WATCH_INTERVAL", 600)                   # доски, с (0 — фон выключен)
-ACCOUNT_INTERVAL = _env_int("WATCH_ACCOUNT_INTERVAL", 3600)  # аккаунты, с (0 — кнопкой и по удалению)
+def account_interval() -> int:
+    """Как часто проверять аккаунты пула, с (0 — кнопкой и когда удалена их доска)."""
+    return settings.knob("watch_account_interval")
+
+
 GAP = 1.0         # пауза между запросами одного прохода, с
 FIRST_DELAY = 30  # первый проход — через полминуты после старта
+IDLE = 30         # как часто фон перечитывает настройки, пока ждёт (включили доски, сменили интервал), с
 
 _DB = os.getenv("STORE_PATH", "/data/links.db")
 _lock = threading.Lock()
@@ -138,7 +141,7 @@ def summary() -> dict:
     for h in _users():
         state = (known.get(h) or {}).get("state") or "unknown"
         counts[state] = counts.get(state, 0) + 1
-    return {"interval": INTERVAL, "account_interval": ACCOUNT_INTERVAL, **STATE, "boards": counts}
+    return {"interval": interval(), "account_interval": account_interval(), **STATE, "boards": counts}
 
 
 def _set_board(h: str, state: str, acc_id: int | None) -> dict | None:
@@ -232,7 +235,7 @@ def _board_line(h: str, sus: list[str], prev: dict | None, state: str, acc_id: i
 
 async def run_once(full: bool = False) -> dict:
     """Один проход: доски каналов, затем аккаунты пула — если подошёл их срок
-    (WATCH_ACCOUNT_INTERVAL) или full (кнопка), а иначе только владельцы досок, удалённых
+    (account_interval()) или full (кнопка), а иначе только владельцы досок, удалённых
     в этом проходе. → {"accounts": {состояние: n}, "boards": {состояние: n}, "unknown": n}."""
     global _last_pass
     async with LOCK:
@@ -253,7 +256,8 @@ async def _run(full: bool) -> dict:
     misses: list[str] = []
     owners = await _boards(out, misses)
     now = time.time()
-    due = full or (ACCOUNT_INTERVAL > 0 and now - (STATE["accounts_at"] or 0) >= ACCOUNT_INTERVAL)
+    every = account_interval()
+    due = full or (every > 0 and now - (STATE["accounts_at"] or 0) >= every)
     accs = [a for a in accounts.all() if due or a.id in owners]
     if accs:
         await _accounts(accs, out, misses)
@@ -329,14 +333,17 @@ async def _accounts(accs: list, out: dict, misses: list[str]) -> None:
 
 
 async def loop() -> None:
-    """Фоновое слежение раз в INTERVAL секунд (WATCH_INTERVAL=0 — выключено)."""
-    if not INTERVAL:
-        return
+    """Фоновое слежение раз в interval() секунд (0 — выключено). Интервал перечитывается не
+    реже раза в IDLE секунд: сменили его в «Настройках» — действует без перезапуска."""
     await asyncio.sleep(FIRST_DELAY)
     while True:
+        every = interval()
+        if not every:
+            await asyncio.sleep(IDLE)
+            continue
         # проход кнопкой «Проверить сейчас» тоже считается — сразу за ним не повторяем
-        if _last_pass is not None and (wait := INTERVAL - (time.monotonic() - _last_pass)) > 0:
-            await asyncio.sleep(wait)
+        if _last_pass is not None and (wait := every - (time.monotonic() - _last_pass)) > 0:
+            await asyncio.sleep(min(wait, IDLE))
             continue
         try:
             await run_once()

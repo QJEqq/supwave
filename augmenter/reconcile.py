@@ -23,16 +23,18 @@ INTERVAL = int(os.getenv("RECONCILE_INTERVAL", "600"))  # секунд межд�
 # Одна сверка или перезаведение канала за раз: фоновый цикл, «Сверить сейчас» и
 # «Пересоздать» из веб-морды не должны заводить один и тот же канал параллельно.
 LOCK = asyncio.Lock()
-# Что было на последней сверке — для веб-морды.
+# Что было на последней сверке — для веб-морды. deferred — сколько каналов ждут аккаунт
+# под доску (все годные на паузе между досками): заведутся на сверке после паузы.
 STATE: dict = {"running": False, "started": None, "finished": None, "error": None, "note": None,
-               "added": 0, "removed": 0, "failed": 0}
+               "added": 0, "removed": 0, "failed": 0, "deferred": 0}
 
 
 async def reconcile_once() -> None:
     if MODE == "off":
         return
     async with LOCK:
-        STATE.update(running=True, started=time.time(), error=None, note=None, added=0, removed=0, failed=0)
+        STATE.update(running=True, started=time.time(), error=None, note=None, added=0, removed=0, failed=0,
+                     deferred=0)
         try:
             await _reconcile()
         except Exception as error:
@@ -62,6 +64,7 @@ async def _reconcile() -> None:
         print("[reconcile] панель не вернула ни одного юзера, а склад не пуст — пропускаю (похоже на сбой)", flush=True)
         return
 
+    why_wait = ""
     for su in desired - provisioned:
         if MODE == "dryrun":
             print(f"[reconcile] DRYRUN: завёл бы {su}", flush=True)
@@ -71,9 +74,15 @@ async def _reconcile() -> None:
             store.put(su, link)
             STATE["added"] += 1
             print(f"[reconcile] + {su}", flush=True)
+        except provisioner.Deferred as wait:  # не ошибка: ждёт паузы аккаунтов, одна строка на круг
+            STATE["deferred"] += 1
+            why_wait = str(wait)
         except Exception as error:  # noqa: BLE001 — один юзер не должен ронять круг
             STATE["failed"] += 1
             print(f"[reconcile] ошибка провижина {su}: {error}", flush=True)
+    if STATE["deferred"]:
+        print(f"[reconcile] каналов ждут доску: {STATE['deferred']} — {why_wait}; заведутся на сверке "
+              "после паузы", flush=True)
 
     for su in provisioned - desired:
         if MODE == "dryrun":

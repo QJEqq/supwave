@@ -209,6 +209,9 @@ input[type=text], input[type=password], input[type=number], input[type=search], 
 textarea { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; min-height: 160px; resize: vertical; }
 input[type=search] { width: auto; min-width: 200px; padding: 6px 10px; }
 .check { display: flex; gap: 8px; align-items: center; color: var(--ink-2); margin: 0 0 14px; }
+select { font: inherit; font-size: 13px; color: var(--ink); background: var(--page); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; max-width: 220px; }
+.who { display: grid; gap: 3px; justify-items: start; }
+.who b { font-weight: 600; }
 
 /* вход */
 .login { min-height: 100vh; display: grid; place-items: center; padding: 16px; }
@@ -229,6 +232,11 @@ input[type=search] { width: auto; min-width: 200px; padding: 6px 10px; }
 .set .check { margin: 6px 0; color: var(--ink); }
 .set .bar { margin: 10px 0 0; }
 .set input[type=text] { max-width: 440px; }
+.set input[type=number] { width: 96px; }
+.knobs { margin: 6px 0 0; }
+.knobrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 4px 0; }
+.knobrow > span:first-child { min-width: 290px; }
+.knobrow .small { color: var(--muted); font-size: 12px; }
 .sqlist { display: grid; gap: 2px; margin: 2px 0 8px 26px; }
 .sqlist.dim { opacity: .4; pointer-events: none; }
 .sq { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 4px 0; cursor: pointer; }
@@ -321,7 +329,8 @@ button.pill:hover { background: color-mix(in srgb, var(--h) 22%, transparent); }
 const KEY = 'augmenter.token';
 // API — под тем же префиксом, что и страница (/admin/ или ADMIN_PREFIX на домене панели).
 const BASE = location.pathname.replace(/\/+$/, '');
-const S = { token: '', summary: null, nodes: null, channels: null, accounts: null, log: [], logFilter: '', tab: 'nodes', busy: new Set() };
+const S = { token: '', summary: null, nodes: null, channels: null, accounts: null, log: [], logFilter: '', tab: 'nodes', busy: new Set(),
+  redo: null, chf: { q: '', status: '', node: '', account: '', carrier: '', board: '' } };
 const NAMES = { boards: 'доска', vyandex: 'волга', cupsonline: 'cups', avito: 'авито', direct: 'direct' };
 // Носители, которые можно включать каналу (порядок — как в settings.CARRIERS): подпись и чем платим.
 const CARRIERS = [
@@ -473,8 +482,8 @@ async function loadSummary() { S.summary = await call('GET', BASE + '/summary');
 async function loadNodes() { S.nodes = (await call('GET', BASE + '/nodes')).nodes; drawTop(); if (S.tab === 'nodes' && changed('nodes', S.nodes)) renderNodes(); }
 async function loadChannels() {
   const r = await call('GET', BASE + '/channels');
-  S.channels = r.channels; S.defaultCarriers = r.default_carriers || [];
-  if (S.tab === 'channels' && changed('channels', [S.channels, S.defaultCarriers, [...S.busy]])) renderChannels();
+  S.channels = r.channels; S.defaultCarriers = r.default_carriers || []; S.redo = r.redo || null;
+  if (S.tab === 'channels' && changed('channels', [S.channels, S.defaultCarriers, [...S.busy], S.redo])) renderChannels();
 }
 async function loadPool() { S.accounts = (await call('GET', BASE + '/accounts')).accounts; if (S.tab === 'pool' && changed('pool', S.accounts)) renderPool(); }
 async function loadLog() { S.log = (await call('GET', BASE + '/log?n=500')).lines; if (S.tab === 'log') renderLog(); }
@@ -500,10 +509,24 @@ function reconcileSub(r) {
   else if (r.running) parts.push('идёт сейчас…');
   else if (r.finished) {
     parts.push(ago(r.finished));
-    parts.push('+' + r.added + ' −' + r.removed + (r.failed ? ' · ошибок: ' + r.failed : ''));
+    parts.push('+' + r.added + ' −' + r.removed + (r.deferred ? ' · ждут доску: ' + r.deferred : '') +
+      (r.failed ? ' · ошибок: ' + r.failed : ''));
   } else parts.push('ещё не было');
   if (r.mode !== 'off') parts.push('каждые ' + Math.round(r.interval / 60) + ' мин');
   return parts;
+}
+// Пауза между досками на одном аккаунте (ручка режима разработчика Досок в «Настройках»).
+function pauseWhy(gap) {
+  return 'Между двумя досками на одном аккаунте — пауза' + (gap ? ' ' + dur(gap) : '') +
+    ' (меняется в «Настройках»): пачку досок подряд Яндекс принимает за бота';
+}
+function poolPause(s) {
+  const p = s.pool || {};
+  if (!s.pool_board_gap || !p.paused) return '';
+  const why = pauseWhy(s.pool_board_gap) + '. Каналы с доской ждут свободный аккаунт и заводятся на сверке после паузы, а не без доски';
+  return el('div', { class: 'sub' }, p.board_wait
+    ? status('warning', 'все на паузе до ' + at(Date.now() / 1000 + p.board_wait), why)
+    : status('muted', 'на паузе: ' + p.paused, why));
 }
 // Плитка слежения (watch.py): что Доски отвечают гостю про доски каналов.
 function watchTile(w) {
@@ -513,7 +536,7 @@ function watchTile(w) {
   btn.addEventListener('click', watchNow);
   const every = (s) => (s % 3600 === 0 ? s / 3600 + ' ч' : Math.round(s / 60) + ' мин');
   const when = [w.running ? 'идёт сейчас…' : w.finished ? 'проверено ' + ago(w.finished) : 'ещё не проверялись'];
-  if (!w.interval) when.push('само не следит (WATCH_INTERVAL=0)');
+  if (!w.interval) when.push('само не следит (интервал 0 в «Настройках»)');
   else when.push('доски — раз в ' + every(w.interval),
     w.account_interval ? 'аккаунты — раз в ' + every(w.account_interval) : 'аккаунты — кнопкой и когда удалена их доска');
   const bad = [];
@@ -558,6 +581,7 @@ function renderTop() {
   const seats = s.pool.total * s.pool_max_docs;
   const used = s.pool.active_docs;
   const pct = seats ? Math.min(100, Math.round(used * 100 / seats)) : 0;
+  const refused = s.pool.refused;
   const r = s.reconcile;
   const rbtn = el('button', { class: 'btn small', type: 'button', disabled: r.mode === 'off' || r.running }, r.running ? 'Сверка идёт…' : 'Сверить сейчас');
   rbtn.addEventListener('click', reconcileNow);
@@ -570,9 +594,10 @@ function renderTop() {
       el('div', { class: 'meter' + (pct >= 90 ? ' crit' : pct >= 70 ? ' warn' : ''), role: 'meter', 'aria-label': 'Занято мест под каналы',
         'aria-valuemin': '0', 'aria-valuemax': String(seats), 'aria-valuenow': String(used) }, el('span', { style: 'width:' + pct + '%' })),
       el('div', { class: 'sub' }, 'каналов на аккаунтах: ' + used + ' из ' + seats),
-      s.pool.refused || s.pool.signed_out ? el('div', { class: 'sub' },
-        s.pool.refused ? status('critical', 'Доски отказывают: ' + s.pool.refused, 'HTTP 403, код 210 — так выглядит бан; под новые доски такие аккаунты не берутся') : '',
-        s.pool.signed_out ? status('warning', 'нет входа: ' + s.pool.signed_out, 'код 201 — перезалей куки') : '') : ''),
+      refused || s.pool.signed_out ? el('div', { class: 'sub' },
+        refused ? status('critical', 'Доски отказывают: ' + refused, 'HTTP 403, код 210 — так выглядит бан; под новые доски такие аккаунты не берутся') : '',
+        s.pool.signed_out ? status('warning', 'нет входа: ' + s.pool.signed_out, 'код 201 — перезалей куки') : '') : '',
+      poolPause(s)),
     watchTile(s.watch || {}),
     tile('Сверка', r.mode === 'off' ? 'выключена' : r.mode === 'dryrun' ? 'проба' : 'включена',
       el('div', { class: 'sub' }, reconcileSub(r).map((p) => el('span', {}, p))),
@@ -759,40 +784,138 @@ async function showLog(c) {
      el('button', { class: 'btn', type: 'button', onclick: () => $('#dlg').close() }, 'Закрыть')]);
   load();
 }
+// Постоянные части вкладки (шапка, подсказка, поиск с фильтрами, таблица): перерисовывается
+// только их содержимое — поле поиска не теряет фокус, пока список каналов обновляется.
+let CH = null;
+const CH_EMPTY = { q: '', status: '', node: '', account: '', carrier: '', board: '' };
+const STATUS_OPTS = [['', 'состояние: все'], ['online', 'online'], ['processing', 'processing'], ['offline', 'offline']];
+const BOARD_OPTS = [['', 'доска: все'], ['open', 'жива'], ['closed', 'закрыта'], ['deleted', 'удалена'], ['unchecked', 'не проверялась'], ['none', 'без доски']];
+const boardKey = (c) => (!c.board ? 'none' : c.board.state || 'unchecked');
+const distinct = (list) => [...new Set(list.filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ru'));
+function channelsUI() {
+  if (CH) return CH;
+  const search = el('input', { type: 'search', placeholder: 'юзер, shortUuid, канал, нода, аккаунт', value: S.chf.q, 'aria-label': 'Поиск каналов' });
+  search.addEventListener('input', () => { S.chf.q = search.value; renderChannels(); });
+  const pick = (key, label) => {
+    const s = el('select', { 'aria-label': label });
+    s.addEventListener('change', () => { S.chf[key] = s.value; renderChannels(); });
+    return s;
+  };
+  const sel = { status: pick('status', 'Состояние'), node: pick('node', 'Нода'), account: pick('account', 'Аккаунт'),
+    carrier: pick('carrier', 'Носитель'), board: pick('board', 'Доска') };
+  const reset = el('button', { class: 'btn small', type: 'button' }, 'Сбросить');
+  reset.addEventListener('click', () => { S.chf = { ...CH_EMPTY }; search.value = ''; renderChannels(); });
+  CH = { search, sel, reset, head: el('div', { class: 'bar' }), hint: el('p', { class: 'hint' }),
+    bar: el('div', { class: 'bar' }, search, Object.values(sel), reset), body: el('div', {}) };
+  $('#tab-channels').replaceChildren(CH.head, CH.hint, CH.bar, CH.body);
+  return CH;
+}
+// Список фильтра: опции меняются, только когда поменялся их набор (иначе открытый список закрылся бы).
+function fillSelect(s, opts, key) {
+  const sig = JSON.stringify(opts);
+  if (s.dataset.sig !== sig) { s.replaceChildren(...opts.map(([v, t]) => el('option', { value: v }, t))); s.dataset.sig = sig; }
+  if (!opts.some(([v]) => v === S.chf[key])) S.chf[key] = '';
+  s.value = S.chf[key];
+}
+function channelMatch(c, f) {
+  if (f.status && c.status !== f.status) return false;
+  if (f.node && c.node !== f.node) return false;
+  if (f.account && c.account !== f.account) return false;
+  if (f.carrier && !(c.carriers || []).includes(f.carrier)) return false;
+  if (f.board && boardKey(c) !== f.board) return false;
+  const q = f.q.trim().toLowerCase();
+  return !q || [c.user, c.short_uuid, c.channel, c.node, c.account].some((v) => v && String(v).toLowerCase().includes(q));
+}
 function renderChannels() {
-  const box = $('#tab-channels');
-  const head = el('div', { class: 'bar' }, el('h2', {}, 'Каналы'), el('span', { class: 'muted' }, S.channels ? S.channels.length + ' шт.' : ''));
-  const hint = el('p', { class: 'hint' }, 'Канал заводится сам на сверке каждому юзеру из нужного сквада. Снять доступ — в Remnawave (отключить, дать истечь или убрать из сквада): {{BRAND}} снимет канал на ближайшей сверке. «Доска» — пускает ли доска канала гостей (так в неё входит ядро); «удалена» — Яндекс удалил её, обычно вместе с баном аккаунта: канал на ней не работает, пересоздай его.');
-  if (!S.channels) { box.replaceChildren(head, hint, el('p', { class: 'muted' }, 'Загружаю…')); return; }
-  const body = !S.channels.length
-    ? el('div', { class: 'empty' }, 'Каналов пока нет.')
-    : el('div', { class: 'tablewrap' }, el('table', {},
-        el('thead', {}, el('tr', {}, ['Юзер (shortUuid)', 'Канал', 'Нода', 'Аккаунт', 'Носители', 'Доска', 'Состояние', 'Носитель', 'Трафик', 'Клиент', 'Вход', 'Ядро', ''].map((t) => el('th', { scope: 'col' }, t)))),
-        el('tbody', {}, S.channels.map((c) => {
-          const link = el('button', { class: 'btn small', type: 'button' }, 'ссылка');
-          link.addEventListener('click', async () => {
-            try { copy((await call('GET', BASE + '/channels/' + encodeURIComponent(c.short_uuid) + '/link')).link, link); }
-            catch (e) { fail(e); }
-          });
-          const busy = c.busy || S.busy.has(c.short_uuid);
-          const redo = el('button', { class: 'btn small', type: 'button', disabled: busy, onclick: () => reprovision(c) }, 'пересоздать');
-          const log = el('button', { class: 'btn small', type: 'button', disabled: !c.node, onclick: () => showLog(c) }, 'журнал');
-          return el('tr', {},
-            el('td', {}, pill(c.short_uuid, 'c1 mono')),
-            el('td', {}, pill(c.channel, 'c2 mono')),
-            el('td', {}, c.node ? pill(c.node, 'c3') : pill('—', 'muted')),
-            el('td', {}, c.account ? pill(c.account, 'c4') : pill('общий из env', 'muted')),
-            el('td', {}, carriersCell(c, busy)),
-            el('td', {}, boardCell(c)),
-            el('td', {}, stateCell(c)),
-            el('td', {}, carrierCell(c)),
-            el('td', {}, trafficCell(c)),
-            el('td', {}, clientCell(c)),
-            el('td', {}, signinCell(c)),
-            el('td', {}, coreUseCell(c)),
-            el('td', { class: 'actions' }, el('div', { class: 'acts' }, log, link, redo)));
-        }))));
-  box.replaceChildren(head, hint, body);
+  const ui = channelsUI();
+  const all = S.channels || [];
+  const f = S.chf;
+  ui.hint.textContent = 'Канал заводится сам на сверке каждому юзеру из нужного сквада. Снять доступ — в Remnawave (отключить, дать истечь или убрать из сквада): {{BRAND}} снимет канал на ближайшей сверке. Поиск — по имени юзера в Remnawave, shortUuid, каналу, ноде и аккаунту.' +
+    ' «Доска» — пускает ли доска канала гостей (так в неё входит ядро); «удалена» — Яндекс удалил её: канал на ней не работает, пересоздай его.';
+  fillSelect(ui.sel.status, STATUS_OPTS, 'status');
+  fillSelect(ui.sel.node, [['', 'нода: все'], ...distinct(all.map((c) => c.node)).map((n) => [n, n])], 'node');
+  fillSelect(ui.sel.account, [['', 'аккаунт: все'], ...distinct(all.map((c) => c.account)).map((a) => [a, a])], 'account');
+  fillSelect(ui.sel.carrier, [['', 'носитель: все'], ...CARRIERS.map(([id, name]) => [id, name])], 'carrier');
+  fillSelect(ui.sel.board, BOARD_OPTS, 'board');
+  const active = !!(f.q.trim() || f.status || f.node || f.account || f.carrier || f.board);
+  ui.reset.hidden = !active;
+  ui.bar.hidden = !all.length;
+  const rows = all.filter((c) => channelMatch(c, f));
+  ui.head.replaceChildren(el('h2', {}, 'Каналы'),
+    el('span', { class: 'muted' }, !S.channels ? '' : active ? 'показано ' + rows.length + ' из ' + all.length : all.length + ' шт.'),
+    el('span', { class: 'grow' }), redoControl(all));
+  if (!S.channels) { ui.body.replaceChildren(el('p', { class: 'muted' }, 'Загружаю…')); return; }
+  if (!all.length) { ui.body.replaceChildren(el('div', { class: 'empty' }, 'Каналов пока нет.')); return; }
+  if (!rows.length) { ui.body.replaceChildren(el('div', { class: 'empty' }, 'Ни один канал не подошёл под поиск и фильтры.')); return; }
+  const cols = ['Юзер', 'Канал', 'Нода', 'Аккаунт', 'Носители', 'Доска', 'Состояние', 'Носитель', 'Трафик', 'Клиент', 'Вход', 'Ядро', ''];
+  ui.body.replaceChildren(el('div', { class: 'tablewrap' }, el('table', {},
+    el('thead', {}, el('tr', {}, cols.map((t) => el('th', { scope: 'col' }, t)))),
+    el('tbody', {}, rows.map(channelRow)))));
+}
+function channelRow(c) {
+  const link = el('button', { class: 'btn small', type: 'button' }, 'ссылка');
+  link.addEventListener('click', async () => {
+    try { copy((await call('GET', BASE + '/channels/' + encodeURIComponent(c.short_uuid) + '/link')).link, link); }
+    catch (e) { fail(e); }
+  });
+  const busy = c.busy || S.busy.has(c.short_uuid);
+  const redo = el('button', { class: 'btn small', type: 'button', disabled: busy, onclick: () => reprovision(c) }, 'пересоздать');
+  const log = el('button', { class: 'btn small', type: 'button', disabled: !c.node, onclick: () => showLog(c) }, 'журнал');
+  return el('tr', {},
+    el('td', {}, el('div', { class: 'who' }, c.user ? el('b', {}, c.user) : '', pill(c.short_uuid, 'c1 mono'))),
+    el('td', {}, pill(c.channel, 'c2 mono')),
+    el('td', {}, c.node ? pill(c.node, 'c3') : pill('—', 'muted')),
+    el('td', {}, c.account ? pill(c.account, 'c4') : pill('общий из env', 'muted')),
+    el('td', {}, carriersCell(c, busy)),
+    el('td', {}, boardCell(c)),
+    el('td', {}, stateCell(c)),
+    el('td', {}, carrierCell(c)),
+    el('td', {}, trafficCell(c)),
+    el('td', {}, clientCell(c)),
+    el('td', {}, signinCell(c)),
+    el('td', {}, coreUseCell(c)),
+    el('td', { class: 'actions' }, el('div', { class: 'acts' }, log, link, redo)));
+}
+// Пересоздать разом каналы с удалённой доской: очередь идёт на сервере, по одному каналу.
+function redoControl(all) {
+  const R = S.redo || {};
+  if (R.running) {
+    const n = R.done + R.failed + R.skipped;
+    const what = R.stopping ? 'останавливаю очередь…' : 'пересоздаю каналы с удалённой доской: ' + n + ' из ' + R.total +
+      (R.wait_until ? ' · следующий — после паузы, около ' + at(R.wait_until) : R.current ? ' · сейчас ' + R.current : '') +
+      (R.failed ? ' · ошибок: ' + R.failed : '');
+    return el('span', { class: 'cellrow' },
+      status(R.stopping ? 'muted' : 'warning', what, 'Очередь идёт на сервере — страницу можно закрыть. Подробности — в журнале'),
+      R.stopping ? '' : el('button', { class: 'btn small', type: 'button', onclick: redoStop }, 'Остановить'));
+  }
+  const last = R.finished && Date.now() / 1000 - R.finished < 3600
+    ? status(R.failed ? 'warning' : 'muted', 'пересоздано ' + R.done + ' из ' + R.total + (R.failed ? ', ошибок: ' + R.failed : '') + ' · ' + ago(R.finished),
+      'Последняя очередь пересоздания каналов с удалённой доской; подробности — в журнале')
+    : '';
+  const dead = all.filter((c) => c.board && c.board.state === 'deleted' && !c.busy && !S.busy.has(c.short_uuid));
+  if (!dead.length) return last;
+  return el('span', { class: 'cellrow' }, last,
+    el('button', { class: 'btn', type: 'button', onclick: () => redoDead(dead) }, 'Пересоздать с удалённой доской: ' + dead.length));
+}
+async function redoDead(dead) {
+  const gap = S.summary ? S.summary.pool_board_gap : 0;
+  const who = dead.map((c) => c.user || c.short_uuid);
+  const ok = await confirmBox('Пересоздать каналы с удалённой доской: ' + dead.length + '?',
+    'По одному, в фоне: канал снимется с ноды и заведётся заново с выбранными ему носителями — новые доска, ' +
+    'документ и комнаты, новый ключ; у юзера сменится ссылка со следующим обновлением подписки. ' +
+    (gap ? 'Доска на одном аккаунте — не чаще раза в ' + dur(gap) + ': когда все аккаунты на паузе, очередь ждёт, а каналы до своей очереди работают как сейчас. ' : '') +
+    'Если под доску годных аккаунтов нет, канал заведётся без неё. ' +
+    'Каналы: ' + who.slice(0, 12).join(', ') + (who.length > 12 ? ' и ещё ' + (who.length - 12) : '') + '.', 'Пересоздать');
+  if (!ok) return;
+  try {
+    const r = await call('POST', BASE + '/redo-dead');
+    toast(r.busy ? 'Очередь уже идёт' : 'Пересоздаю каналы с удалённой доской: ' + r.total + ' — ход виден здесь и в журнале', 'good');
+    await loadChannels();
+  } catch (e) { fail(e); }
+}
+async function redoStop() {
+  try { await call('DELETE', BASE + '/redo-dead'); toast('Очередь остановится после текущего канала', 'good'); await loadChannels(); }
+  catch (e) { fail(e); }
 }
 // Доска канала глазами слежения (watch.py): что Доски отвечают гостю про неё.
 function boardCell(c) {
@@ -818,7 +941,7 @@ function boardCell(c) {
     el('span', { class: 'small' }, b.created ? 'живёт ' + dur(Date.now() / 1000 - b.created) : seen));
 }
 async function reprovision(c) {
-  const ok = await confirmBox('Пересоздать канал ' + c.short_uuid + '?',
+  const ok = await confirmBox('Пересоздать канал ' + (c.user ? c.user + ' (' + c.short_uuid + ')' : c.short_uuid) + '?',
     'Канал снимется с ноды и заведётся заново: новые доска, документ и комнаты, новый ключ. У юзера сменится ссылка — подтянется со следующим обновлением подписки.', 'Пересоздать');
   if (!ok) return;
   try { await call('POST', BASE + '/channels/' + encodeURIComponent(c.short_uuid) + '/reprovision'); }
@@ -842,8 +965,9 @@ async function watchBusy(su) {
 
 // ---- носители канала (ползунки) -------------------------------------------------
 function carrierSwitches(selected, onchange) {
+  const list = CARRIERS;
   const boxes = {};
-  const rows = CARRIERS.map(([id, name, note]) => {
+  const rows = list.map(([id, name, note]) => {
     const cb = el('input', { type: 'checkbox', role: 'switch', value: id });
     cb.checked = selected.includes(id);
     if (onchange) cb.addEventListener('change', onchange);
@@ -853,8 +977,8 @@ function carrierSwitches(selected, onchange) {
   });
   return {
     node: el('div', { class: 'swlist' }, rows),
-    picked: () => CARRIERS.map(([id]) => id).filter((id) => boxes[id].checked),
-    set: (list) => { for (const [id, cb] of Object.entries(boxes)) cb.checked = list.includes(id); },
+    picked: () => list.map(([id]) => id).filter((id) => boxes[id].checked),
+    set: (ids) => { for (const [id, cb] of Object.entries(boxes)) cb.checked = ids.includes(id); },
     disable: (v) => { for (const cb of Object.values(boxes)) { cb.disabled = v; cb.closest('.sw').classList.toggle('dis', v); } },
   };
 }
@@ -887,7 +1011,7 @@ function editCarriers(c) {
     apply.disabled = nothing || (!want.length && !direct);
     note.textContent = !want.length && !direct ? 'Без direct каналу нужен хоть один носитель.'
       : nothing ? 'Канал уже такой.'
-      : 'Канал пересоздастся с: ' + (carrierNames(want) || 'только direct') + '. Новые доска / документ / комнаты и новый ключ — ссылка у юзера сменится со следующим обновлением подписки.' +
+      : 'Канал пересоздастся с: ' + (carrierNames(want) || 'только direct') + '. Новые ' + (want.includes('boards') ? 'доска / ' : '') + 'документ / комнаты и новый ключ — ссылка у юзера сменится со следующим обновлением подписки.' +
         (want.some((x) => x === 'cupsonline' || x === 'avito') ? ' cups и Авито лучше всего работают со свежим ядром на ноде и в приложении (фиксы от 17.11).' : '');
   };
   const sw = carrierSwitches(c.own_carriers || def, update);
@@ -919,35 +1043,43 @@ const ACC_BOARDS = {
 };
 function accBoardsCell(a) {
   const v = ACC_BOARDS[a.boards_state];
-  if (!v) return pill('не проверялся', 'muted', 'Доски об этом аккаунте ещё не спрашивали — спросит проверка или первая доска на нём');
+  // пауза между досками — только у тех, кого без неё взяли бы под доску
+  const pause = a.boards_state !== 'refused' && a.boards_state !== 'signed_out' && a.boards_free > Date.now() / 1000
+    ? el('span', { class: 'small', title: pauseWhy(S.summary && S.summary.pool_board_gap) + '. Следующую доску на этом аккаунте заведут не раньше' },
+      'пауза до ' + at(a.boards_free))
+    : '';
+  if (!v) {
+    const p = pill('не проверялся', 'muted', 'Доски об этом аккаунте ещё не спрашивали — спросит проверка или первая доска на нём');
+    return pause ? el('span', { class: 'cellrow' }, p, pause) : p;
+  }
   return el('span', { class: 'cellrow' },
     s3(v[0], v[2] + '\nпроверено ' + ago(a.boards_checked), v[1]),
-    el('span', { class: 'small' }, 'с ' + at(a.boards_since)));
+    el('span', { class: 'small' }, 'с ' + at(a.boards_since)), pause);
 }
 function renderPool() {
   const box = $('#tab-pool');
   const max = S.summary ? S.summary.pool_max_docs : '?';
+  const gap = S.summary ? S.summary.pool_board_gap : 0;
   const head = el('div', { class: 'bar' }, el('h2', {}, 'Пул аккаунтов Яндекса'), el('span', { class: 'grow' }),
     el('button', { class: 'btn primary', type: 'button', onclick: addAccountForm }, '+ Добавить аккаунт'));
-  const hint = el('p', { class: 'hint' }, 'По кукам оператора для каждого канала создаются своя доска и свой документ. До ' + max + ' каналов на аккаунт; «прижат» — Яндекс начал отказывать (капча, бан), новых каналов на нём не заводится. «Доски» — что Доски отвечают аккаунту при создании доски и при проверке: если отказывают (HTTP 403, код 210 — так выглядит бан) или не видят вход (код 201), под новые доски он не берётся, канал заводится на следующем, а сам аккаунт вернётся, когда Доски снова пустят.');
+  const hint = el('p', { class: 'hint' }, 'По кукам оператора для каждого канала создаются своя доска и свой документ' +
+    '. До ' + max + ' каналов на аккаунт, новый канал заводится на самом ненагруженном.' +
+    ' «Доски» — что Доски отвечают аккаунту при создании доски и при проверке: если отказывают (HTTP 403, код 210 — так выглядит бан) или не видят вход (код 201), под новые доски он не берётся, канал заводится на следующем, а сам аккаунт вернётся, когда Доски снова пустят.' +
+    (gap ? ' Между двумя досками на одном аккаунте — пауза ' + dur(gap) + ': если все годные аккаунты на ней, каналы с доской ждут и заводятся на сверке после паузы, а не без доски.' : ''));
   if (!S.accounts) { box.replaceChildren(head, hint, el('p', { class: 'muted' }, 'Загружаю…')); return; }
+  const cols = ['Аккаунт', 'Доски', 'Каналов', 'Заведено всего', 'Последний раз', ''];
   const body = !S.accounts.length
     ? el('div', { class: 'empty' }, 'Пул пуст — каналы заводятся на общих доске и документе из env (если они заданы).')
     : el('div', { class: 'tablewrap' }, el('table', {},
-        el('thead', {}, el('tr', {}, ['Аккаунт', 'Состояние', 'Доски', 'Каналов', 'Заведено всего', 'Последний раз', ''].map((t) => el('th', { scope: 'col' }, t)))),
-        el('tbody', {}, S.accounts.map((a) => {
-          const acts = [];
-          if (!a.healthy) acts.push(el('button', { class: 'btn small', type: 'button', onclick: () => healAccount(a) }, 'вернуть в ротацию'));
-          acts.push(el('button', { class: 'btn small danger', type: 'button', onclick: () => deleteAccount(a) }, 'удалить'));
-          return el('tr', {},
-            el('td', {}, el('span', { class: 'cellrow' }, pill(a.label || '#' + a.id, 'c4'), el('span', { class: 'small' }, '#' + a.id))),
-            el('td', {}, a.healthy ? s3('online', 'новые каналы заводятся на нём', 'в ротации') : s3('offline', 'Яндекс начал отказывать (капча, бан): новых каналов на нём нет', 'прижат')),
-            el('td', {}, accBoardsCell(a)),
-            el('td', {}, pill(a.active_docs + ' из ' + max, 'c1')),
-            el('td', {}, pill(String(a.created_docs), 'c2')),
-            el('td', {}, pill(ago(a.last_used), 'c6')),
-            el('td', { class: 'actions' }, el('div', { class: 'acts' }, acts)));
-        }))));
+        el('thead', {}, el('tr', {}, cols.map((t) => el('th', { scope: 'col' }, t)))),
+        el('tbody', {}, S.accounts.map((a) => el('tr', {},
+          el('td', {}, el('span', { class: 'cellrow' }, pill(a.label || '#' + a.id, 'c4'), el('span', { class: 'small' }, '#' + a.id))),
+          el('td', {}, accBoardsCell(a)),
+          el('td', {}, pill(a.active_docs + ' из ' + max, 'c1')),
+          el('td', {}, pill(String(a.created_docs), 'c2')),
+          el('td', {}, pill(ago(a.last_used), 'c6')),
+          el('td', { class: 'actions' }, el('div', { class: 'acts' },
+            el('button', { class: 'btn small danger', type: 'button', onclick: () => deleteAccount(a) }, 'удалить'))))))));
   box.replaceChildren(head, hint, body);
 }
 function addAccountForm() {
@@ -986,10 +1118,6 @@ function addAccountForm() {
     el('button', { class: 'btn primary', type: 'submit', form: 'acc-form' }, 'Добавить'),
   ]);
 }
-async function healAccount(a) {
-  try { await call('POST', BASE + '/accounts/' + a.id + '/healthy'); toast('«' + (a.label || '#' + a.id) + '» снова в ротации', 'good'); await Promise.all([loadPool(), loadSummary()]); }
-  catch (e) { fail(e); }
-}
 async function deleteAccount(a) {
   const extra = a.active_docs ? ' На нём ' + a.active_docs + ' канал(ов): они продолжат работать, но их доски и документы останутся на этом аккаунте.' : '';
   if (!(await confirmBox('Удалить аккаунт «' + (a.label || '#' + a.id) + '»?', 'Куки аккаунта удалятся из пула.' + extra, 'Удалить', true))) return;
@@ -1023,8 +1151,50 @@ function renderSettings() {
   const box = $('#tab-settings');
   const st = S.settings;
   if (!st) { box.replaceChildren(el('div', { class: 'bar' }, el('h2', {}, 'Настройки')), el('p', { class: 'muted' }, 'Загружаю…')); return; }
-  box.replaceChildren(el('div', { class: 'bar' }, el('h2', {}, 'Настройки')), squadsBlock(st), carriersBlock(st), nameBlock(st), uaBlock(st));
+  box.replaceChildren(el('div', { class: 'bar' }, el('h2', {}, 'Настройки')), squadsBlock(st), carriersBlock(st), boardsBlock(st), nameBlock(st), uaBlock(st));
   if (!S.squads && !S.squadsLoading && !S.squadsError) loadSquads();
+}
+// Ручки Досок: на сервере секунды, здесь — минуты.
+const KNOB_ROWS = [
+  ['board_gap', 'Пауза между досками на одном аккаунте', '0 — без паузы', 1],
+  ['watch_interval', 'Проверять доски каналов раз в', '0 — только кнопкой «Проверить сейчас»', 1],
+  ['watch_account_interval', 'Проверять аккаунты пула раз в', '0 — кнопкой и когда удалена их доска', 5],
+];
+function boardsBlock(st) {
+  const inputs = KNOB_ROWS.map(([key, label, zero, min]) => {
+    const k = (st.knobs || {})[key] || { value: 0, env: 0, from: 'env' };
+    const input = el('input', { type: 'number', min: '0', max: '1440', step: '1', value: String(Math.round(k.value / 60)), 'aria-label': label + ', минут' });
+    const row = el('div', { class: 'knobrow' }, el('span', {}, label), input,
+      el('span', { class: 'small' }, 'мин · ' + zero + (min > 1 ? ', иначе от ' + min : '') +
+        (k.from === 'env' ? ' · сейчас — из .env' : ' · в .env: ' + (k.env ? dur(k.env) : '0'))));
+    return { key, min, input, row };
+  });
+  const knobs = el('div', { class: 'knobs' }, inputs.map((x) => x.row));
+  const err = el('div', { class: 'err', role: 'alert', hidden: true });
+  const save = el('button', { class: 'btn primary', type: 'button' }, 'Сохранить');
+  save.addEventListener('click', async () => {
+    err.hidden = true;
+    const body = { knobs: {} };
+    for (const { key, min, input } of inputs) {
+      const v = Number(input.value);
+      if (String(input.value).trim() === '' || !Number.isInteger(v) || v < 0 || v > 1440 || (v && v < min)) {
+        err.textContent = 'Минуты — целое число от 0 до 1440' + (min > 1 ? ' (здесь — 0 или от ' + min + ')' : '') + '.';
+        err.hidden = false;
+        input.focus();
+        return;
+      }
+      body.knobs[key] = v * 60;
+    }
+    try {
+      S.settings = await call('PUT', BASE + '/settings', body);
+      toast('Ручки досок сохранены — действуют сразу', 'good');
+      renderSettings(); loadSummary().catch(() => {});
+    } catch (e) { fail(e); }
+  });
+  return el('div', { class: 'set' },
+    el('h3', {}, 'Доски'),
+    el('p', { class: 'hint' }, 'Ручки доски как носителя. Пауза — между двумя досками на одном аккаунте: пачку досок подряд Яндекс принимает за бота. Слежение — как часто проверять, пускают ли доски каналов гостей и пускают ли Доски аккаунты пула. Действуют сразу, без перезапуска.'),
+    knobs, err, el('div', { class: 'bar' }, save));
 }
 async function loadSquads() {
   S.squadsLoading = true;
@@ -1111,8 +1281,11 @@ function carriersBlock(st) {
     el('h3', {}, 'Носители новых каналов'),
     el('p', { class: 'hint' }, 'С какими носителями заводить канал юзеру. Заведённые каналы не меняются — им носители включают в «Каналах» (кнопка в столбце «Носители», канал пересоздастся). ' +
       (prios ? 'Везёт живой носитель с наивысшим приоритетом: ' + prios + '. ' : '') +
+      'Паузу между досками и частоту их проверок — в блоке «Доски» ниже. ' +
       (st.carriers && st.carriers.from === 'env' ? 'Сейчас — из .env (OPENFLUX_CARRIERS).' : '')),
-    sw.node, el('div', { class: 'bar' }, save));
+    sw.node,
+    !cur.length && !st.direct ? el('p', { class: 'note' }, 'Носителей не выбрано, а без direct канал никуда не ведёт: новые каналы не заведутся. Выбери хоть один.') : '',
+    el('div', { class: 'bar' }, save));
 }
 function uaBlock(st) {
   let list = st.ua_markers.slice();

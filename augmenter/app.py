@@ -31,6 +31,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 
 import accounts
 import admin_ui
+import boards_health as bh
 import journal
 import nodeapi
 import nodes
@@ -75,7 +76,7 @@ _MAX_BODY = 1 << 20  # странице подписки нечего прини
 async def lifespan(app: FastAPI):
     tasks = [
         asyncio.create_task(reconcile.loop()),  # сверка в фоне (no-op при RECONCILE_MODE=off)
-        asyncio.create_task(watch.loop()),  # слежение за Досками (no-op при WATCH_INTERVAL=0)
+        asyncio.create_task(watch.loop()),  # слежение за Досками (спит, пока интервал 0)
     ]
     yield
     for task in tasks:
@@ -155,10 +156,12 @@ async def admin_list(request: Request):
         "stats": accounts.stats(),
         "accounts": [
             {"id": a.id, "label": a.label, "active_docs": a.active_docs,
-             "created_docs": a.created_docs, "healthy": a.healthy, "last_used": a.last_used,
+             "created_docs": a.created_docs, "last_used": a.last_used,
              # что Доски отвечают аккаунту (ok / refused / signed_out, "" — не спрашивали)
              "boards_state": a.boards_state, "boards_since": a.boards_since,
-             "boards_checked": a.boards_checked}
+             "boards_checked": a.boards_checked,
+             # когда заводили доску и когда кончится пауза между досками (0 — паузы нет)
+             "boards_last": a.boards_last, "boards_free": accounts.board_free(a)}
             for a in accounts.all()
         ],
     }
@@ -191,16 +194,6 @@ async def admin_delete(acc_id: int, request: Request):
         return Response(status_code=404)
     accounts.remove(acc_id)
     print(f"[admin] - аккаунт #{acc_id} убран из пула", flush=True)
-    return {"ok": True, "id": acc_id}
-
-
-@app.post(ADMIN_PREFIX + "/accounts/{acc_id}/healthy")
-async def admin_healthy(acc_id: int, request: Request):
-    """Вернуть аккаунт в ротацию после того, как его прижали (капча/бан)."""
-    if not _admin_ok(request):
-        return Response(status_code=404)
-    accounts.mark_healthy(acc_id)
-    print(f"[admin] аккаунт #{acc_id} снова в ротации", flush=True)
     return {"ok": True, "id": acc_id}
 
 
@@ -329,6 +322,7 @@ async def admin_summary(request: Request):
         "node_image": nodes.NODE_IMAGE, "panel_ip": nodes.PANEL_IP,
         "squads": settings.squads(), "link_name": settings.link_name(), "ua_markers": settings.ua_markers(),
         "pool": accounts.stats(), "pool_max_docs": accounts.MAX_DOCS_PER_ACCOUNT,
+        "pool_board_gap": accounts.board_gap(),
         "watch": watch.summary(),
         "nodes": len(nodes.all()), "channels": len(store.keys()),
         "core": (await asyncio.to_thread(provisioner.core_sha))[:12],
@@ -350,6 +344,7 @@ async def admin_channels(request: Request):
             return n.id, None  # нода не ответила: состояние неизвестно
 
     live = dict(await asyncio.gather(*(on_node(n) for n in node_by_id.values())))
+    names = await remnawave.usernames()  # для поиска по имени юзера
     own = settings.channel_overrides()
     watched = watch.boards()
     rows = []
@@ -367,7 +362,7 @@ async def admin_channels(request: Request):
                 st = live[nid].get(ch)
                 state = st["state"] if st else "missing"
         rows.append({
-            "short_uuid": su, "channel": ch,
+            "short_uuid": su, "user": names.get(su) or None, "channel": ch,
             "node_id": nid, "node": node.name if node else None,
             "account_id": aid, "account": (acc.label or f"#{acc.id}") if acc else None,
             "state": state, "restarts": (st or {}).get("restarts", 0), "last_exit": (st or {}).get("last_exit"),
@@ -382,7 +377,7 @@ async def admin_channels(request: Request):
             # доска канала глазами слежения: {hash, state, since, checked, created}; None — доски нет
             "board": watch.channel_board(link, watched),
         })
-    return {"channels": rows, "default_carriers": settings.carriers()["carriers"]}
+    return {"channels": rows, "default_carriers": settings.carriers()["carriers"], "redo": dict(REDO)}
 
 
 @app.get(ADMIN_PREFIX + "/channels/{short_uuid}/log")
@@ -411,17 +406,122 @@ async def admin_channel_link(short_uuid: str, request: Request):
     return {"link": link}
 
 
-async def _reprovision(su: str) -> None:
+def _check_board_wait(short_uuid: str, want: list | None = None) -> None:
+    """Канал с доской, а все годные аккаунты на паузе между досками → 409: пересоздать сейчас —
+    снять рабочий канал и оставить юзера без него до конца паузы."""
+    if (wait := provisioner.board_wait(short_uuid, want)):
+        raise HTTPException(status_code=409, detail=provisioner.pause_text(wait) + " — пересоздай канал после паузы")
+
+
+async def _reprovision(su: str) -> bool:
+    """Снять канал и завести заново (под замком сверки). → False — канал не тронут: ему нужна
+    доска, а все годные аккаунты на паузе между досками (паузу заняла сверка, пока ждали замка)."""
     try:
         async with reconcile.LOCK:
+            # пока ждали очереди, паузу могла занять сверка — тогда старый канал не снимаем
+            if (wait := provisioner.board_wait(su)):
+                print(f"[admin] {su}: не пересоздаю — {provisioner.pause_text(wait)}", flush=True)
+                return False
             print(f"[admin] {su}: пересоздаю канал", flush=True)
             await provisioner.deprovision(su)
             store.delete(su)
             link = await provisioner.provision(su)
             store.put(su, link)
             print(f"[admin] {su}: канал пересоздан", flush=True)
+            return True
     finally:
         _REPROVISIONING.discard(su)
+
+
+# ── пересоздать разом каналы с удалённой доской ─────────────────────────────
+# Кнопка в «Каналах»: каналы, чью доску удалил Яндекс (так её видело слежение), пересоздаются
+# по одному, в фоне, с носителями, выбранными каналу сейчас. Нужна доска, а все годные аккаунты
+# на паузе между досками — очередь ждёт паузу, а канал до своей очереди работает как был.
+REDO: dict = {"running": False, "stopping": False, "total": 0, "done": 0, "failed": 0, "skipped": 0,
+              "current": None, "wait_until": None, "started": None, "finished": None}
+REDO_TICK = 30  # как часто очередь, ждущая паузу, перепроверяет пул и настройки, с
+
+
+def _board_dead(su: str, known: dict | None = None) -> bool:
+    """Доска канала удалена Яндексом (по слежению)."""
+    board = watch.channel_board(store.get(su), known)
+    return bool(board) and board["state"] == bh.DELETED
+
+
+async def _nap(sec: float) -> None:
+    """Подождать до sec секунд; «Остановить» будит сразу."""
+    end = time.monotonic() + sec
+    while not REDO["stopping"] and (left := end - time.monotonic()) > 0:
+        await asyncio.sleep(min(1.0, left))
+
+
+async def _redo_dead(queue: list[str]) -> None:
+    print(f"[admin] пересоздаю каналы с удалённой доской: {len(queue)}", flush=True)
+    try:
+        for su in queue:
+            if REDO["stopping"]:
+                break
+            # пока очередь шла, канал могли снять или пересоздать вручную
+            if su not in store.keys() or su in _REPROVISIONING or not _board_dead(su):
+                REDO["skipped"] += 1
+                continue
+            while not REDO["stopping"]:
+                if (wait := provisioner.board_wait(su)):
+                    REDO["wait_until"] = time.time() + wait
+                    await _nap(min(wait, REDO_TICK))
+                    continue
+                REDO["wait_until"] = None
+                if su not in store.keys() or su in _REPROVISIONING or not _board_dead(su):
+                    REDO["skipped"] += 1  # пока ждали паузу, канал сняли или пересоздали вручную
+                    break
+                REDO["current"] = su
+                _REPROVISIONING.add(su)
+                try:
+                    did = await _reprovision(su)
+                except Exception as error:  # noqa: BLE001 — один канал не останавливает очередь
+                    REDO["failed"] += 1
+                    print(f"[admin] {su}: не пересоздался — {error}", flush=True)
+                    break
+                finally:
+                    REDO["current"] = None
+                if did:
+                    REDO["done"] += 1
+                    break
+                await _nap(1)  # паузу заняла сверка, пока ждали замка, — ждём следующую
+    finally:
+        REDO.update(running=False, current=None, wait_until=None, finished=time.time())
+        print(f"[admin] каналы с удалённой доской: пересоздано {REDO['done']} из {REDO['total']}"
+              + (f", ошибок {REDO['failed']}" if REDO["failed"] else "")
+              + (f", уже не нужно {REDO['skipped']}" if REDO["skipped"] else "")
+              + (" — очередь остановлена" if REDO["stopping"] else ""), flush=True)
+
+
+@app.post(ADMIN_PREFIX + "/redo-dead")
+async def admin_redo_dead(request: Request):
+    """Пересоздать разом каналы с удалённой доской (см. REDO). Ход — в /channels (redo) и в журнале."""
+    if not _admin_ok(request):
+        return Response(status_code=404)
+    if REDO["running"]:
+        return {"ok": True, "busy": True}
+    known = watch.boards()
+    queue = [su for su in sorted(store.keys()) if su not in _REPROVISIONING and _board_dead(su, known)]
+    if not queue:
+        raise HTTPException(status_code=409, detail="каналов с удалённой доской нет")
+    REDO.update(running=True, stopping=False, total=len(queue), done=0, failed=0, skipped=0, current=None,
+                wait_until=None, started=time.time(), finished=None)
+    _spawn(_redo_dead(queue), "пересоздание каналов с удалённой доской")
+    return {"ok": True, "started": True, "total": len(queue)}
+
+
+@app.delete(ADMIN_PREFIX + "/redo-dead")
+async def admin_redo_stop(request: Request):
+    """Остановить очередь: канал, который пересоздаётся прямо сейчас, доделается."""
+    if not _admin_ok(request):
+        return Response(status_code=404)
+    if REDO["running"] and not REDO["stopping"]:
+        REDO["stopping"] = True
+        print("[admin] очередь пересоздания каналов с удалённой доской: останавливаю", flush=True)
+    return {"ok": True, "running": REDO["running"]}
 
 
 @app.post(ADMIN_PREFIX + "/channels/{short_uuid}/reprovision")
@@ -433,6 +533,7 @@ async def admin_channel_reprovision(short_uuid: str, request: Request):
     if short_uuid not in store.keys():
         raise HTTPException(status_code=404, detail="нет такого канала")
     if short_uuid not in _REPROVISIONING:
+        _check_board_wait(short_uuid)
         _REPROVISIONING.add(short_uuid)
         _spawn(_reprovision(short_uuid), f"{short_uuid}: не пересоздался")
     return {"ok": True, "busy": reconcile.LOCK.locked()}
@@ -468,6 +569,7 @@ async def admin_channel_carriers(short_uuid: str, request: Request):
     own = None if isinstance(body, dict) and body.get("carriers") is None else _carriers_body(body)
     if short_uuid in _REPROVISIONING:
         raise HTTPException(status_code=409, detail="канал уже пересоздаётся — дождись")
+    _check_board_wait(short_uuid, settings.carriers()["carriers"] if own is None else own)  # до записи выбора
     settings.set_channel_carriers(short_uuid, own)
     print(f"[admin] {short_uuid}: носители — " + (", ".join(own) if own is not None else "по умолчанию"), flush=True)
     _REPROVISIONING.add(short_uuid)
@@ -491,7 +593,7 @@ async def admin_reconcile(request: Request):
 @app.post(ADMIN_PREFIX + "/watch/run")
 async def admin_watch_run(request: Request):
     """Проверить доски каналов и все аккаунты пула сейчас, не дожидаясь расписания
-    (работает и при WATCH_INTERVAL=0). Итог — в журнале и в /summary (watch)."""
+    (работает и при интервале 0). Итог — в журнале и в /summary (watch)."""
     if not _admin_ok(request):
         return Response(status_code=404)
     if watch.LOCK.locked():
@@ -502,16 +604,22 @@ async def admin_watch_run(request: Request):
 
 @app.get(ADMIN_PREFIX + "/settings")
 async def admin_settings(request: Request):
-    """Настройки из морды (поверх .env): кому openflux, имя ссылки, клиенты."""
+    """Настройки из морды (поверх .env): кому openflux, имя ссылки, клиенты, носители и
+    ручки Досок."""
     if not _admin_ok(request):
         return Response(status_code=404)
     return {"squads": settings.squads(), "link_name": settings.link_name(), "ua_markers": settings.ua_markers(),
             "carriers": settings.carriers(), "carrier_types": list(settings.CARRIERS), "direct": provisioner.DIRECT,
+            "knobs": settings.knobs(),
             "env": {"squads": settings.ENV_SQUADS, "link_name": settings.ENV_LINK_NAME, "ua_markers": settings.ENV_UA,
                     "carriers": settings.ENV_CARRIERS}}
 
 
 _PRINTABLE = re.compile(r"[^\x00-\x1f\x7f]+")
+# Ручки Досок, секунды: 0 — выключено, иначе от и до; подпись — для журнала.
+_KNOB_RANGE = {"board_gap": (60, 86400, "пауза между досками"),
+               "watch_interval": (60, 86400, "проверка досок"),
+               "watch_account_interval": (300, 86400, "проверка аккаунтов")}
 
 
 def _text(v, what: str, lo: int, hi: int) -> str:
@@ -524,8 +632,9 @@ def _text(v, what: str, lo: int, hi: int) -> str:
 @app.put(ADMIN_PREFIX + "/settings")
 async def admin_settings_put(request: Request):
     """Сохранить, что пришло: squads {mode: all|squads, squads: [uuid], names: [имя]},
-    link_name (шаблон, {node} — имя ноды), ua_markers [метка], carriers [носитель]
-    (носители новых каналов; заведённые каналы не трогаются)."""
+    link_name (шаблон, {node} — имя ноды), ua_markers [метка], knobs {board_gap|watch_interval|
+    watch_account_interval: с} (ручки Досок), carriers [носитель] (носители новых каналов;
+    заведённые каналы не трогаются)."""
     if not _admin_ok(request):
         return Response(status_code=404)
     try:
@@ -553,6 +662,18 @@ async def admin_settings_put(request: Request):
         markers = list(dict.fromkeys(_text(m, "метка клиента", 2, 64) for m in raw))[:20]
         settings.set_ua_markers(markers)
         done.append("клиенты: " + (", ".join(markers) or "никто"))
+    if "knobs" in body:
+        raw = body["knobs"]
+        if not isinstance(raw, dict) or not raw or any(k not in _KNOB_RANGE for k in raw):
+            raise HTTPException(status_code=400, detail="knobs: " + ", ".join(_KNOB_RANGE))
+        for name, v in raw.items():  # сначала проверить все, потом сохранять
+            lo, hi, _ = _KNOB_RANGE[name]
+            if not isinstance(v, int) or isinstance(v, bool) or not (v == 0 or lo <= v <= hi):
+                raise HTTPException(status_code=400, detail=f"{name}: 0 или от {lo} до {hi} с")
+        for name, v in raw.items():
+            settings.set_knob(name, v)
+        done.append("ручки досок: " + ", ".join(f"{_KNOB_RANGE[n][2]} — " + (f"{v // 60} мин" if v else "выкл.")
+                                                for n, v in raw.items()))
     if "carriers" in body:
         carriers = _carriers_body(body)
         settings.set_carriers(carriers)

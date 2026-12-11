@@ -66,6 +66,6 @@ for a in accounts.all():
     have = [k for k in KEY if k in jar]
     lack = [k for k in KEY if k not in jar]
     status, data = bh.init_csrf(jar)
-    print(f"#{a.id} {a.label or '—'} ({'в ротации' if a.healthy else 'прижат'}, каналов {a.active_docs}; {stored(a)}): "
+    print(f"#{a.id} {a.label or '—'} (каналов {a.active_docs}; {stored(a)}): "
           f"кук {len(jar)}, есть {', '.join(have) or '—'}" + (f", НЕТ {', '.join(lack)}" if lack else "")
           + f" → init-csrf сейчас: {describe(status, data)}")
