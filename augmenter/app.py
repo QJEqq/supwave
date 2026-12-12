@@ -374,8 +374,9 @@ async def admin_channels(request: Request):
             "cpu": (st or {}).get("cpu"), "rss": (st or {}).get("rss"), "since": (st or {}).get("since"),
             # носители: что в ссылке канала сейчас, что выбрано ему в морде (None — по умолчанию)
             "carriers": _link_carriers(link), "own_carriers": own.get(su),
-            # доска канала глазами слежения: {hash, state, since, checked, created}; None — доски нет
-            "board": watch.channel_board(link, watched),
+            # доска канала: {hash, state, since, checked, created, node} — что знает слежение и
+            # сидит ли на ней сейчас ядро канала (node: up/down/unknown); None — доски нет
+            "board": watch.channel_board(link, watched, watch.node_board(st)),
         })
     return {"channels": rows, "default_carriers": settings.carriers()["carriers"], "redo": dict(REDO)}
 
@@ -592,8 +593,8 @@ async def admin_reconcile(request: Request):
 
 @app.post(ADMIN_PREFIX + "/watch/run")
 async def admin_watch_run(request: Request):
-    """Проверить доски каналов и все аккаунты пула сейчас, не дожидаясь расписания
-    (работает и при интервале 0). Итог — в журнале и в /summary (watch)."""
+    """Проверить доски каналов (сначала у нод, см. watch.py) и все аккаунты пула сейчас, не
+    дожидаясь расписания (работает и при интервале 0). Итог — в журнале и в /summary (watch)."""
     if not _admin_ok(request):
         return Response(status_code=404)
     if watch.LOCK.locked():

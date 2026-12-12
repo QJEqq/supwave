@@ -334,7 +334,7 @@ const S = { token: '', summary: null, nodes: null, channels: null, accounts: nul
 const NAMES = { boards: 'доска', vyandex: 'волга', cupsonline: 'cups', avito: 'авито', direct: 'direct' };
 // Носители, которые можно включать каналу (порядок — как в settings.CARRIERS): подпись и чем платим.
 const CARRIERS = [
-  ['boards', 'доска', 'Яндекс Доски · ~80 КБ/с · доска на аккаунте пула'],
+  ['boards', 'доска', 'Яндекс Доски · самый быстрый, хватает на YouTube 1080p · доска на аккаунте пула'],
   ['vyandex', 'волга', 'Яндекс Документы · 4–6 КБ/с · документ и вход аккаунта пула'],
   ['cupsonline', 'cups', 'cups.online · ~70 КБ/с · анонимные комнаты; лимит сервиса — на адрес ноды, общий для её каналов'],
   ['avito', 'авито', 'Avito Code · ~24 КБ/с · анонимные комнаты; запасной, самый медленный из анонимных'],
@@ -543,7 +543,8 @@ function watchTile(w) {
   if (b.deleted) bad.push(status('critical', 'удалены: ' + b.deleted, 'Яндекс удалил доски (код 250) — каналы на них не работают, их надо пересоздать'));
   if (b.closed) bad.push(status('warning', 'не пускают гостей: ' + b.closed));
   if (b.unknown) bad.push(status('muted', 'не проверялись: ' + b.unknown, 'доски из ссылок каналов, о которых слежение Доски ещё не спрашивало'));
-  if (w.last && w.last.unknown) bad.push(status('warning', 'без ответа: ' + w.last.unknown, 'Доски не ответили на часть запросов — подробности в журнале'));
+  if (w.last && w.last.unknown) bad.push(status('warning', 'без ответа: ' + w.last.unknown, 'Доски или ноды не ответили — подробности в журнале'));
+  if (total && w.last && w.last.asked != null) when.push(w.last.asked ? 'Яндекс спросили о досках: ' + w.last.asked : 'доски видны с нод — Яндекс не спрашивали');
   return tile('Доски каналов', total ? (b.open || 0) + ' из ' + total : '—',
     el('div', { class: 'sub' }, total ? 'пускают гостей' : 'досок в каналах нет'),
     bad.length ? el('div', { class: 'sub' }, bad) : '',
@@ -789,8 +790,9 @@ async function showLog(c) {
 let CH = null;
 const CH_EMPTY = { q: '', status: '', node: '', account: '', carrier: '', board: '' };
 const STATUS_OPTS = [['', 'состояние: все'], ['online', 'online'], ['processing', 'processing'], ['offline', 'offline']];
-const BOARD_OPTS = [['', 'доска: все'], ['open', 'жива'], ['closed', 'закрыта'], ['deleted', 'удалена'], ['unchecked', 'не проверялась'], ['none', 'без доски']];
-const boardKey = (c) => (!c.board ? 'none' : c.board.state || 'unchecked');
+const BOARD_OPTS = [['', 'доска: все'], ['open', 'жива'], ['down', 'не на связи'], ['closed', 'закрыта'], ['deleted', 'удалена'], ['unchecked', 'не проверялась'], ['none', 'без доски']];
+// «не на связи» — ядро канала к доске сейчас не подключено, а слежение ничего плохого о ней не знает.
+const boardKey = (c) => (!c.board ? 'none' : c.board.node === 'down' && (!c.board.state || c.board.state === 'open') ? 'down' : c.board.state || 'unchecked');
 const distinct = (list) => [...new Set(list.filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ru'));
 function channelsUI() {
   if (CH) return CH;
@@ -831,7 +833,7 @@ function renderChannels() {
   const all = S.channels || [];
   const f = S.chf;
   ui.hint.textContent = 'Канал заводится сам на сверке каждому юзеру из нужного сквада. Снять доступ — в Remnawave (отключить, дать истечь или убрать из сквада): {{BRAND}} снимет канал на ближайшей сверке. Поиск — по имени юзера в Remnawave, shortUuid, каналу, ноде и аккаунту.' +
-    ' «Доска» — пускает ли доска канала гостей (так в неё входит ядро); «удалена» — Яндекс удалил её: канал на ней не работает, пересоздай его.';
+    ' «Доска»: «жива» — ядро канала сидит на ней (или она пускает гостей); «не на связи» — ядро к ней не подключено; «удалена» — Яндекс удалил её: канал на ней не работает, пересоздай его.';
   fillSelect(ui.sel.status, STATUS_OPTS, 'status');
   fillSelect(ui.sel.node, [['', 'нода: все'], ...distinct(all.map((c) => c.node)).map((n) => [n, n])], 'node');
   fillSelect(ui.sel.account, [['', 'аккаунт: все'], ...distinct(all.map((c) => c.account)).map((a) => [a, a])], 'account');
@@ -924,6 +926,11 @@ function boardCell(c) {
   const h = 'Доска ' + b.hash.slice(0, 8) + '…';
   const made = b.created ? 'создана ' + at(b.created) : 'создана до слежения';
   const seen = b.checked ? 'проверено ' + ago(b.checked) : '';
+  if (boardKey(c) === 'down') {
+    return el('span', { class: 'cellrow' },
+      s3('processing', 'Ядро канала к доске ' + b.hash.slice(0, 8) + '… сейчас не подключено: переподключается — или её удалили. Скажет проверка досок или журнал канала.\n' +
+        made + (seen ? ' · ' + seen : ''), 'не на связи'));
+  }
   if (!b.state) return pill('не проверялась', 'muted', h + ': слежение ещё не спрашивало о ней Доски');
   if (b.state === 'deleted') {
     return el('span', { class: 'cellrow' },
@@ -937,7 +944,7 @@ function boardCell(c) {
       el('span', { class: 'small' }, 'с ' + at(b.since)));
   }
   return el('span', { class: 'cellrow' },
-    s3('online', h + ' пускает гостей.\n' + made + (seen ? ' · ' + seen : ''), 'жива'),
+    s3('online', b.node === 'up' ? h + ': ядро канала сидит на ней прямо сейчас.\n' + made : h + ' пускает гостей.\n' + made + (seen ? ' · ' + seen : ''), 'жива'),
     el('span', { class: 'small' }, b.created ? 'живёт ' + dur(Date.now() / 1000 - b.created) : seen));
 }
 async function reprovision(c) {
@@ -1193,7 +1200,7 @@ function boardsBlock(st) {
   });
   return el('div', { class: 'set' },
     el('h3', {}, 'Доски'),
-    el('p', { class: 'hint' }, 'Ручки доски как носителя. Пауза — между двумя досками на одном аккаунте: пачку досок подряд Яндекс принимает за бота. Слежение — как часто проверять, пускают ли доски каналов гостей и пускают ли Доски аккаунты пула. Действуют сразу, без перезапуска.'),
+    el('p', { class: 'hint' }, 'Ручки доски как носителя. Пауза — между двумя досками на одном аккаунте: пачку досок подряд Яндекс принимает за бота. Слежение — как часто узнавать, живы ли доски каналов и пускают ли Доски аккаунты пула. Живую доску панель видит с ноды и Яндекс о ней не спрашивает: к нему она идёт, только когда доска на ноде отвалилась. Действуют сразу, без перезапуска.'),
     knobs, err, el('div', { class: 'bar' }, save));
 }
 async function loadSquads() {

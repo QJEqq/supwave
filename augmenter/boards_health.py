@@ -28,17 +28,42 @@ from __future__ import annotations
 import base64
 import http.cookiejar
 import json
-import os
+import random
 import re
 import urllib.error
 import urllib.request
+from datetime import date
 
 BASE = "https://boards.yandex.ru"
 API = BASE + "/api"
-# Тот же User-Agent, что у ядра (transport/yandex/boards.go): проверка видит Доски
-# такими же, какими их видит ядро.
-UA = ("Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/153.0.0.0 Mobile Safari/537.36")
+
+
+def browser(today: date | None = None) -> dict[str, str]:
+    """Заголовки, которыми браузер представляется в каждом запросе. Панель — самый
+    распространённый, Chrome на Windows, тот же, которым ядро создаёт доски
+    (commonBoardsBrowser в transport/yandex/boards_browser.go): одна учётка — один браузер.
+    Версия растёт по календарю: 160 была у Chrome 2026-12-09, дальше +1 в три недели —
+    медленнее настоящей, чтобы её не обогнать. Состав и порядок Sec-Ch-Ua следуют из
+    версии, как у самого Chrome."""
+    v = 160 + min(100, max(0, ((today or date.today()) - date(2026, 12, 9)).days // 21))
+    signs = " (:-./);=?_"
+    brands = ["", "", ""]
+    for at, brand in zip(((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0))[v % 6], (
+            f'"Not{signs[v % 11]}A{signs[(v + 1) % 11]}Brand";v="{("8", "99", "24")[v % 3]}"',
+            f'"Chromium";v="{v}"', f'"Google Chrome";v="{v}"')):
+        brands[at] = brand
+    return {
+        "User-Agent": f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                      f"Chrome/{v}.0.0.0 Safari/537.36",
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Sec-Ch-Ua": ", ".join(brands), "Sec-Ch-Ua-Mobile": "?0", "Sec-Ch-Ua-Platform": '"Windows"',
+    }
+
+
+# Под каким именем панель заходит на доску гостем, чтобы проверить её (guest_name).
+GUEST_NAMES = ("Алексей", "Анастасия", "Антон", "Валентина", "Виктория", "Владимир", "Галина", "Григорий",
+               "Диана", "Дмитрий", "Елена", "Иван", "Ирина", "Константин", "Кристина", "Лариса", "Леонид",
+               "Мария", "Михаил", "Наталья", "Николай", "Павел", "Руслан", "Софья", "Станислав", "Татьяна")
 
 # Что Доски отвечают аккаунту (accounts.boards_state; "" — ещё не спрашивали).
 OK = "ok"
@@ -70,7 +95,7 @@ def _api(action: str, content: dict, *, referer: str, cookie: str = "", opener=N
     запрос не дошёл, тогда в теле {"_error": "…"}. Тело ответа с ошибкой (403) тоже
     читаем: в нём код."""
     headers = {
-        "User-Agent": UA, "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest",
+        **browser(), "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest",
         "Accept": "application/json, text/javascript, */*; q=0.01",
         "Origin": BASE, "Referer": referer,
     }
@@ -190,6 +215,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_names: dict[str, str] = {}  # hash доски → под каким именем панель на неё заходит
+
+
+def guest_name(hash_: str) -> str:
+    """Имя проверяющего для доски: случайное, но одно и то же, пока панель работает."""
+    return _names.setdefault(hash_, random.choice(GUEST_NAMES))
+
+
 def guest_check(hash_: str, timeout: float = 20) -> tuple[int, dict, bool]:
     """Войти на доску гостем так же, как ядро: GET /whiteboard/?hash= (куки страницы) →
     POST request-guest-token. → (HTTP-статус запроса токена, тело, выдана ли кука
@@ -197,7 +230,7 @@ def guest_check(hash_: str, timeout: float = 20) -> tuple[int, dict, bool]:
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), _NoRedirect())
     page = urllib.request.Request(f"{BASE}/whiteboard/?hash={hash_}", headers={
-        "User-Agent": UA, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"})
+        **browser(), "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"})
     try:
         with opener.open(page, timeout=timeout) as r:
             r.read()
@@ -208,7 +241,7 @@ def guest_check(hash_: str, timeout: float = 20) -> tuple[int, dict, bool]:
             return 0, {"_error": "страница доски ушла на капчу"}, False
     except Exception as e:  # noqa: BLE001
         return 0, {"_error": str(e)}, False
-    status, data = _api("request-guest-token", {"name": "guest_" + os.urandom(3).hex(), "hash": hash_},
+    status, data = _api("request-guest-token", {"name": guest_name(hash_), "hash": hash_},
                         referer=f"{BASE}/guest/?hash={hash_}", opener=opener, timeout=timeout)
     return status, data, any(c.name == f"token_{hash_}" for c in jar)
 

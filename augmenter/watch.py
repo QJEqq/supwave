@@ -1,14 +1,20 @@
 """Слежение: живы ли доски каналов и пускают ли Доски аккаунты пула.
 
 С 2026-12 Яндекс банит аккаунт-владельца доски и удаляет ВСЕ его доски (свежий аккаунт
-с одной почтой продержался ~11 минут). Ядро на ноде об этом не сообщает — бесконечно
-переподключается к удалённой доске, — и канал в морде выглядел живым. Слежение спрашивает
-у Досок с адреса панели:
-- раз в interval() — про каждую доску из ссылок каналов, без входа, как гость
-  (boards_health.guest_check): пускает гостей / не пускает / удалена;
-- раз в account_interval() и сразу, как удалена доска аккаунта, — про аккаунты пула,
-  по их кукам (init-csrf): вход ок / отказ 403-210 / нет входа 201. Реже, чем доски: это
-  запрос от имени владельца, а пока ищем, за что банят, лишняя активность аккаунта — помеха.
+с одной почтой продержался ~11 минут). Ядро на ноде бесконечно переподключается к
+удалённой доске, и канал в морде выглядел живым. Поэтому слежение:
+- раз в interval() узнаёт про каждую доску из ссылок каналов. Сначала — у ноды: ядро
+  канала сидит на доске (носитель boards поднят) — доска жива, и Яндекс ни о чём не
+  спрашиваем. На удалённой доске ядро не сидит: сервер шлёт ему 213 и рвёт связь. К
+  самим Доскам с адреса панели идём, только когда на ноде доска не поднята или нода про
+  неё не знает, — без входа, как гость (boards_health.guest_check): пускает гостей / не
+  пускает / удалена. Молчит сама нода — не спрашиваем: канал всё равно не работает;
+- раз в account_interval() и сразу, как удалена доска аккаунта, спрашивает Доски про
+  аккаунты пула, по их кукам (init-csrf): вход ок / отказ 403-210 / нет входа 201. Это
+  запрос от имени владельца, поэтому аккаунт, на котором прямо сейчас живёт доска
+  канала, по расписанию не трогаем: у забаненного Яндекс удаляет все доски.
+Так обычный проход не делает к Яндексу ни одного запроса: раньше панель каждые 10 минут
+заходила новым гостем на каждую доску.
 Смены пишет в журнал ([watch]; у удалённой доски — сколько она прожила), а состояние
 аккаунта двигает ротацию (accounts.pick): под новые доски не берётся аккаунт, которому
 Доски отказывают, и возвращается сам, когда его снова пускают.
@@ -18,7 +24,8 @@
 удаления — в журнале ядра канала на ноде: «Presentation deleted» (код 213).
 Оба интервала — ручки Досок в «Настройках» (пока там не заданы — WATCH_INTERVAL и
 WATCH_ACCOUNT_INTERVAL из .env), меняются без перезапуска. Интервал досок 0 — фоновое
-слежение выключено; кнопка «Проверить сейчас» в морде проверяет всё сразу.
+слежение выключено; кнопка «Проверить сейчас» в морде проверяет всё сразу: доски — так
+же, сначала у нод, аккаунты — все.
 """
 from __future__ import annotations
 
@@ -32,6 +39,8 @@ import time
 
 import accounts
 import boards_health as bh
+import nodeapi
+import nodes
 import settings
 import store
 
@@ -49,6 +58,11 @@ def account_interval() -> int:
 GAP = 1.0         # пауза между запросами одного прохода, с
 FIRST_DELAY = 30  # первый проход — через полминуты после старта
 IDLE = 30         # как часто фон перечитывает настройки, пока ждёт (включили доски, сменили интервал), с
+STATS_FRESH = 180  # статистика ядра с ноды годится, если она не старше, с (ядро пишет её раз в 20 с)
+
+# Что нода знает про доску канала (node_board): ядро на ней сидит; не сидит; не сказала
+# (старый агент, канал не на ноде-агенте, статистика устарела); сама нода не ответила.
+UP, DOWN, UNKNOWN, SILENT = "up", "down", "unknown", "silent"
 
 _DB = os.getenv("STORE_PATH", "/data/links.db")
 _lock = threading.Lock()
@@ -112,16 +126,55 @@ def boards() -> dict[str, dict]:
     return {r[0]: {"state": r[1], "since": r[2], "checked": r[3], "created": r[4], "acc_id": r[5]} for r in rows}
 
 
-def channel_board(link: str | None, known: dict | None = None) -> dict | None:
-    """Доска канала для морды: {hash, state, since, checked, created} (state "" — ещё не
-    проверялась). None — доски в канале нет. known — boards(), чтобы не читать базу на
-    каждый канал."""
+def channel_board(link: str | None, known: dict | None = None, on_node: str = UNKNOWN) -> dict | None:
+    """Доска канала для морды: {hash, state, since, checked, created, node} (state "" — ещё
+    не проверялась). None — доски в канале нет. known — boards(), чтобы не читать базу на
+    каждый канал; on_node — что о доске говорит ядро канала (node_board): сидит на ней —
+    она жива, что бы ни помнило слежение (оно может быть и выключено)."""
     hashes = link_boards(link)
     if not hashes:
         return None
     rec = (boards() if known is None else known).get(hashes[0]) or {}
-    return {"hash": hashes[0], "state": rec.get("state", ""), "since": rec.get("since", 0),
-            "checked": rec.get("checked", 0), "created": rec.get("created", 0)}
+    out = {"hash": hashes[0], "state": rec.get("state", ""), "since": rec.get("since", 0),
+           "checked": rec.get("checked", 0), "created": rec.get("created", 0), "node": on_node}
+    if on_node == UP:
+        out.update(state=bh.OPEN, checked=int(time.time()))
+    return out
+
+
+def node_board(status: dict | None, now: float | None = None) -> str:
+    """Что ядро канала на ноде говорит о своей доске: UP / DOWN / UNKNOWN. status — запись
+    канала из nodeapi.channels(); доска — носитель boards в статистике ядра."""
+    stats = (status or {}).get("stats") or {}
+    if (status or {}).get("state") != "running" or abs((now or time.time()) - (stats.get("at") or 0)) > STATS_FRESH:
+        return UNKNOWN
+    up = [bool(c.get("up")) for c in stats.get("carriers") or [] if str(c.get("name") or "").startswith("boards")]
+    return UNKNOWN if not up else UP if any(up) else DOWN
+
+
+async def _ask_nodes(users: dict[str, list[str]]) -> dict[str, str]:
+    """hash доски → что про неё знают ноды её каналов (UP / DOWN / UNKNOWN / SILENT)."""
+    from provisioner import _channel  # не вверху: провиженер сам импортирует слежение
+
+    live: dict[int, dict | None] = {}
+
+    async def ask(node) -> None:
+        try:
+            live[node.id] = {c.get("channel"): c for c in await nodeapi.channels(node)}
+        except nodeapi.NodeError:
+            live[node.id] = None
+
+    await asyncio.gather(*(ask(n) for n in nodes.all()))
+    out: dict[str, str] = {}
+    for h, sus in users.items():
+        said = set()
+        for su in sus:
+            nid = nodes.bound(su)
+            on_node = live.get(nid, {}) if nid is not None else {}
+            said.add(SILENT if on_node is None else node_board(on_node.get(_channel(su))))
+        # доска одна на несколько каналов (общая из env): хватит одного, кто на ней сидит
+        out[h] = next((x for x in (UP, DOWN, UNKNOWN, SILENT) if x in said), UNKNOWN)
+    return out
 
 
 def _users() -> dict[str, list[str]]:
@@ -252,13 +305,16 @@ async def run_once(full: bool = False) -> dict:
 
 
 async def _run(full: bool) -> dict:
-    out: dict = {"accounts": {}, "boards": {}, "unknown": 0}
+    out: dict = {"accounts": {}, "boards": {}, "unknown": 0, "asked": 0}
     misses: list[str] = []
-    owners = await _boards(out, misses)
+    owners, alive = await _boards(out, misses)
     now = time.time()
     every = account_interval()
     due = full or (every > 0 and now - (STATE["accounts_at"] or 0) >= every)
-    accs = [a for a in accounts.all() if due or a.id in owners]
+    # по расписанию не спрашиваем про аккаунт с живой доской (см. вверху) — кроме тех, кому
+    # Доски отказали в прошлый раз: вдруг снова пускают. Кнопкой — всех
+    accs = [a for a in accounts.all() if a.id in owners or full
+            or (due and (a.id not in alive or a.boards_state in (bh.REFUSED, bh.SIGNED_OUT)))]
     if accs:
         await _accounts(accs, out, misses)
     if due:
@@ -270,33 +326,45 @@ async def _run(full: bool) -> dict:
     return out
 
 
-async def _boards(out: dict, misses: list[str]) -> set[int]:
-    """Проверить гостем доски из ссылок каналов и записать ответы. → аккаунты, чьи доски
-    удалены в этом проходе."""
+async def _boards(out: dict, misses: list[str]) -> tuple[set[int], set[int]]:
+    """Узнать про доски из ссылок каналов — у нод, а где нода доску не держит, гостем у
+    самих Досок — и записать ответы. out["asked"] — сколько раз пришлось идти к Яндексу.
+    → (аккаунты, чьи доски удалены в этом проходе; аккаунты, на которых доска жива)."""
     users = _users()
     _prune(set(users))
     known = boards()
+    said = await _ask_nodes(users) if users else {}
     owners: set[int] = set()
+    alive: set[int] = set()
     for h, sus in users.items():
         before = known.get(h)
         if before and before["state"] == bh.DELETED:  # удалённая доска не воскресает
             out["boards"][bh.DELETED] = out["boards"].get(bh.DELETED, 0) + 1
             continue
-        status, data, got = await asyncio.to_thread(bh.guest_check, h)
-        state = bh.board_state(status, data, got)
-        if state is None:
-            misses.append(f"доска {h[:8]}…: {_why(status, data)}")
+        if said[h] == UP:
+            state = bh.OPEN
+        elif said[h] == SILENT:
+            misses.append(f"доска {h[:8]}…: нода не отвечает")
+            continue
         else:
-            acc_id = (before or {}).get("acc_id") or accounts.bound_acc(sus[0])
-            prev = _set_board(h, state, acc_id)
-            # смену пишем всегда, первое знакомство — только если с доской беда
-            if (prev is None and state != bh.OPEN) or (prev is not None and prev["state"] != state):
-                print(_board_line(h, sus, prev, state, acc_id), flush=True)
-            if state == bh.DELETED and acc_id:
-                owners.add(acc_id)
-            out["boards"][state] = out["boards"].get(state, 0) + 1
-        await asyncio.sleep(GAP)
-    return owners
+            status, data, got = await asyncio.to_thread(bh.guest_check, h)
+            out["asked"] += 1
+            await asyncio.sleep(GAP)
+            state = bh.board_state(status, data, got)
+            if state is None:
+                misses.append(f"доска {h[:8]}…: {_why(status, data)}")
+                continue
+        acc_id = (before or {}).get("acc_id") or accounts.bound_acc(sus[0])
+        prev = _set_board(h, state, acc_id)
+        # смену пишем всегда, первое знакомство — только если с доской беда
+        if (prev is None and state != bh.OPEN) or (prev is not None and prev["state"] != state):
+            print(_board_line(h, sus, prev, state, acc_id), flush=True)
+        if acc_id and state == bh.DELETED:
+            owners.add(acc_id)
+        elif acc_id and state == bh.OPEN:
+            alive.add(acc_id)
+        out["boards"][state] = out["boards"].get(state, 0) + 1
+    return owners, alive - owners
 
 
 async def _accounts(accs: list, out: dict, misses: list[str]) -> None:

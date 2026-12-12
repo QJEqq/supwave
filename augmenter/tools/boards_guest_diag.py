@@ -7,20 +7,21 @@
 import base64
 import http.cookiejar
 import json
-import secrets
 import sys
 import urllib.request
 
 H = sys.argv[1]
 GUEST_ONLY = "--guest-only" in sys.argv
-UA = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Mobile Safari/537.36"
+BROWSER = {  # обычный Chrome на Windows; в панели то же самое — boards_health.browser()
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36",
+    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"}
 BOARD = f"https://boards.yandex.ru/whiteboard/?hash={H}"
 
 
 def api(action, content, cookie=None, opener=None, referer="https://boards.yandex.ru/cabinet/"):
     body = json.dumps({"action": action, "content": base64.b64encode(json.dumps(content).encode()).decode()}).encode()
     req = urllib.request.Request("https://boards.yandex.ru/api", data=body, method="POST", headers={
-        "User-Agent": UA, "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest",
+        **BROWSER, "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest",
         "Accept": "application/json, text/javascript, */*; q=0.01", "Origin": "https://boards.yandex.ru",
         "Referer": referer})
     if cookie:
@@ -32,8 +33,8 @@ def api(action, content, cookie=None, opener=None, referer="https://boards.yande
 def guest_can_join():
     jar = http.cookiejar.CookieJar()
     op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    op.open(urllib.request.Request(BOARD, headers={"User-Agent": UA}), timeout=20).read()
-    ans = api("request-guest-token", {"name": "guest_" + secrets.token_hex(3), "hash": H},
+    op.open(urllib.request.Request(BOARD, headers=BROWSER), timeout=20).read()
+    ans = api("request-guest-token", {"name": "Анна", "hash": H},
               opener=op, referer=f"https://boards.yandex.ru/guest/?hash={H}")
     return any(c.name == "token_" + H for c in jar), ans
 
