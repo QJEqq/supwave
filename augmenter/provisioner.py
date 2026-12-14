@@ -73,6 +73,7 @@ NODE_MODE = os.getenv("OPENFLUX_NODE_MODE", "l3")
 # И в node.conf экзита (priority_<тип>= в копии node-install.sh / агенту), И в
 # ссылку клиента (oflink --priorities) — стороны совпадают.
 PRIORITY_TYPES = ("direct", "boards", "cupsonline", "avito", "vyandex")  # что понимает копия node-install.sh
+_NAMES = {"boards": "доска", "vyandex": "волга", "cupsonline": "cups", "avito": "авито"}  # как в морде
 DEFAULT_PRIORITIES = {"direct": 100, "boards": 70, "cupsonline": 60, "avito": 55, "vyandex": 50}
 
 # direct = прямой TCP на порт ноды. По умолчанию ВЫКЛЮЧЕН: на каждый канал — свой
@@ -156,10 +157,22 @@ def _yandex_cookies() -> str:
     return os.getenv("OPENFLUX_YANDEX_COOKIES", "").strip()
 
 
+class NoCarriers(RuntimeError):
+    """Канала не будет: без direct ему нужен хоть один носитель, а ни один из выбранных не
+    создался (в тексте — почему) или не выбран ни один. Нода не тронута."""
+
+
+def chosen(short_uuid: str) -> bool:
+    """Каналу есть из чего собраться: выбран хоть один носитель (или включён direct)."""
+    return DIRECT or bool(settings.carriers_for(short_uuid))
+
+
 async def provision(short_uuid: str) -> str:
     """Завести канал под shortUuid → openflux://-ссылка."""
     if not _SHORT.fullmatch(short_uuid):
         raise ValueError(f"плохой shortUuid: {short_uuid!r}")
+    if not chosen(short_uuid):
+        raise NoCarriers("каналу не выбрано ни одного носителя")
     if STUB:
         await asyncio.sleep(2)
         return f"openflux://v1/DEMO-{short_uuid}"
@@ -401,17 +414,12 @@ def _avito_pairs() -> int:
 AVITO_PAIRS = _avito_pairs()
 
 
-async def _make_rooms(typ: str) -> str:
-    """Комнаты cups.online / Авито под канал — анонимно, визардом ядра; ответ —
-    упакованный список комнат (URL носителя в node.conf и ссылке). "" на ошибке."""
+async def _make_rooms(typ: str) -> tuple[str, str]:
+    """Комнаты cups.online / Авито под канал — анонимно, визардом ядра. → (упакованный
+    список комнат — URL носителя в node.conf и ссылке, "") или ("", текст ошибки)."""
     if typ == "avito":
-        return await _wizard("createAvitoRooms", {}, "rooms", {"AVITO_ROOMS": str(AVITO_PAIRS)})
-    return await _wizard("createRooms", {}, "rooms")
-
-
-async def _wizard(method: str, params: dict, field: str, env: dict | None = None) -> str:
-    """Один запрос к core --node-wizard → значение поля field ответа ("" на ошибке)."""
-    return (await _wizard_try(method, params, field, env))[0]
+        return await _wizard_try("createAvitoRooms", {}, "rooms", {"AVITO_ROOMS": str(AVITO_PAIRS)})
+    return await _wizard_try("createRooms", {}, "rooms")
 
 
 async def _wizard_try(method: str, params: dict, field: str, env: dict | None = None) -> tuple[str, str]:
@@ -478,7 +486,7 @@ def board_wait(short_uuid: str, want: list | None = None) -> int:
     return accounts.board_wait() or 0
 
 
-async def _account_for_channel(want) -> tuple[accounts.Account | None, str]:
+async def _account_for_channel(want) -> tuple[accounts.Account | None, str, str]:
     """Аккаунт пула под доску и документ канала — и сама доска, если она выбрана.
 
     pick() резервирует самый ненагруженный аккаунт, которому Доски сейчас не отказывают
@@ -489,11 +497,11 @@ async def _account_for_channel(want) -> tuple[accounts.Account | None, str]:
     аккаунту: аккаунты не трогаем. Остальные сбои (сеть, таймаут, капча, «гостей не
     пускает») аккаунт не трогают: как и раньше, канал заводится без доски, а документ — на
     этом же аккаунте. Доски не вышло, а документ нужен — он заводится на аккаунте, в
-    котором есть вход (отказ Досок Документам не мешает). Аккаунта нет вовсе → (None, ""),
+    котором есть вход (отказ Досок Документам не мешает). Аккаунта нет вовсе → None,
     и провижн берёт общие доску/док из env. Годные под доску есть, но все на паузе между
     досками (в том числе после отказа предыдущего) → Deferred: канал подождёт.
-    → (аккаунт или None, URL доски или "")."""
-    tried = 0
+    → (аккаунт или None, URL доски или "", почему доски нет)."""
+    tried, what = 0, ""
     while "boards" in want and tried < ACCOUNT_TRIES:
         acc = accounts.pick(need_boards=True)
         if acc is None:
@@ -505,14 +513,14 @@ async def _account_for_channel(want) -> tuple[accounts.Account | None, str]:
         if board_url:
             accounts.set_boards_state(acc.id, boards_health.OK)
             watch.board_created(board_url, acc.id)
-            return acc, board_url
+            return acc, board_url, ""
         why = boards_health.verdict_from_wizard(error)
         if why is None:
-            return acc, ""  # сбой не про аккаунт: канал без доски, документ — на нём же
+            return acc, "", error  # сбой не про аккаунт: канал без доски, документ — на нём же
         if why == boards_health.REFUSED and await asyncio.to_thread(boards_health.address_ok) is False:
             print("[provision] Доски отвечают 403 и без входа: похоже, отказывают адресу панели, а не "
                   "аккаунту — аккаунты не трогаю, канал без доски", flush=True)
-            return acc, ""
+            return acc, "", "Доски отказывают адресу панели (403), аккаунт ни при чём"
         accounts.release(acc.id)
         accounts.set_boards_state(acc.id, why)
         print(f"[provision] аккаунт #{acc.id} «{acc.label or '—'}»: {boards_health.REASON[why]} — под доски "
@@ -529,9 +537,9 @@ async def _account_for_channel(want) -> tuple[accounts.Account | None, str]:
     if acc is not None:
         if "boards" in want:
             print(f"[provision] канал без доски, документ — на аккаунте #{acc.id} «{acc.label or '—'}»", flush=True)
-        return acc, ""
+        return acc, "", what
     print("[provision] в пуле нет годного аккаунта — беру общие доску/док из env (если заданы)", flush=True)
-    return None, ""
+    return None, "", what
 
 
 async def _make_link(name: str, key: str, host: str, port: int, transports: list | None = None,
@@ -658,15 +666,19 @@ async def _provision_real(short_uuid: str) -> str:
     #    Комнаты cups.online и Авито — анонимно, визардом ядра. Best-effort: что не
     #    создалось — в канал не идёт.
     transports: list = []
+    why: dict = {}  # носитель → почему не создался: не выйдет ни одного — это и будет причиной
     cookies = ""
     acc = None
     if "boards" in want or "vyandex" in want:
-        acc, board_url = await _account_for_channel(want)
-        if acc is not None:
+        acc, board_url, why["boards"] = await _account_for_channel(want)
+        if acc is None:
+            why["vyandex"] = "в пуле нет годного аккаунта"
+        else:
             if "boards" in want and _doc_ok("boards", board_url):
                 transports.append({"type": "boards", "url": board_url})
             if "vyandex" in want:
-                volga_url = _volga_url((await _make_doc("createVolgaDoc", acc.cookies))[0])
+                volga_url, why["vyandex"] = await _make_doc("createVolgaDoc", acc.cookies)
+                volga_url = _volga_url(volga_url)
                 if _doc_ok("vyandex", volga_url):
                     transports.append({"type": "vyandex", "url": volga_url})
                     # куки нужны только volga-экзиту (входит по URL дока); boards — гостем
@@ -688,15 +700,15 @@ async def _provision_real(short_uuid: str) -> str:
                         print("[provision] OPENFLUX_YANDEX_COOKIES — не base64 cookie-store, volga без входа", flush=True)
     for typ in ("cupsonline", "avito"):
         if typ in want:
-            rooms = await _make_rooms(typ)
+            rooms, why[typ] = await _make_rooms(typ)
             if _ROOMS_OK.fullmatch(rooms):
                 transports.append({"type": typ, "url": rooms})
             elif rooms:
                 print(f"[provision] {typ}: визард вернул не список комнат — канал без него", flush=True)
     if not DIRECT and not transports:
-        # без direct такой канал никуда не ведёт: ни один носитель не создался
-        raise RuntimeError(f"без direct каналу нужен хоть один носитель, а не создался ни один из выбранных "
-                           f"({', '.join(want) or 'ничего не выбрано'}; причина — в строках [provision] выше)")
+        # без direct такой канал никуда не ведёт
+        raise NoCarriers("ни один выбранный носитель не создался — "
+                         + "; ".join(f"{_NAMES[t]}: {why.get(t) or 'создался, но адрес не подошёл ноде'}" for t in want))
     present = {t["type"] for t in transports} | ({"direct"} if DIRECT else set())
     prios = {t: n for t, n in prios.items() if t in present}  # в node.conf и ссылку — только свои
     mix = "+".join([t["type"] for t in transports] + (["direct"] if DIRECT else []))

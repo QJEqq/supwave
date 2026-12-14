@@ -337,9 +337,13 @@ const CARRIERS = [
   ['boards', 'доска', 'Яндекс Доски · самый быстрый, хватает на YouTube 1080p · доска на аккаунте пула'],
   ['vyandex', 'волга', 'Яндекс Документы · 4–6 КБ/с · документ и вход аккаунта пула'],
   ['cupsonline', 'cups', 'cups.online · ~70 КБ/с · анонимные комнаты; лимит сервиса — на адрес ноды, общий для её каналов'],
-  ['avito', 'авито', 'Avito Code · ~24 КБ/с · анонимные комнаты; запасной, самый медленный из анонимных'],
+  ['avito', 'авито', 'Avito Code · новые каналы не поднимет: комнаты с декабря 2026 создают только сотрудники Авито после входа'],
 ];
+// Канала сейчас нет (c.down): почему. Из списка он не пропадает — ему можно выбрать другие носители.
+const DOWN = { carriers: 'без носителей', wait: 'ждёт доску', error: 'не завёлся' };
 const carrierNames = (list) => (list || []).map((x) => NAMES[x] || x).join(' · ');
+const chosen = (c) => c.own_carriers || S.defaultCarriers || [];  // что каналу выбрано (даже если сейчас его нет)
+const canRun = (c) => chosen(c).length > 0 || !!(S.summary && S.summary.direct);  // из этого выйдет канал
 const $ = (sel) => document.querySelector(sel);
 
 function el(tag, attrs, ...kids) {
@@ -590,7 +594,9 @@ function renderTop() {
     tile('Ноды online', S.nodes ? (byStatus.online || 0) + ' из ' + nodes.length : '…',
       el('div', { class: 'sub' }, !S.nodes ? '' : !nodes.length ? 'нод нет'
         : ['online', 'processing', 'offline'].filter((k) => byStatus[k]).map((k) => s3(k, null, byStatus[k] + ' ' + k)))),
-    tile('Каналы', String(s.channels), el('div', { class: 'sub' }, s.channels ? 'по одному на юзера' : 'заведутся на сверке')),
+    tile('Каналы', String(s.channels), el('div', { class: 'sub' }, s.channels ? 'по одному на юзера' : 'заведутся на сверке'),
+      el('div', { class: 'sub' }, Object.keys(DOWN).filter((k) => (s.channels_down || {})[k])
+        .map((k) => status('warning', DOWN[k] + ': ' + s.channels_down[k], 'Каналы, которых сейчас нет, — причина во вкладке «Каналы», кнопка «почему»')))),
     tile('Пул аккаунтов', s.pool.usable + ' из ' + s.pool.total,
       el('div', { class: 'meter' + (pct >= 90 ? ' crit' : pct >= 70 ? ' warn' : ''), role: 'meter', 'aria-label': 'Занято мест под каналы',
         'aria-valuemin': '0', 'aria-valuemax': String(seats), 'aria-valuenow': String(used) }, el('span', { style: 'width:' + pct + '%' })),
@@ -720,6 +726,7 @@ async function deleteNode(n) {
 // ---- каналы ------------------------------------------------------------------
 function stateCell(c) {
   if (c.busy || S.busy.has(c.short_uuid)) return s3('processing', 'пересоздаётся');
+  if (c.down) return el('span', { class: 'cellrow' }, s3(c.status, c.down.why, DOWN[c.down.kind]), el('span', { class: 'small' }, 'с ' + at(c.down.since)));
   const why = {
     running: c.restarts ? 'работает; перезапусков: ' + c.restarts : 'работает',
     restarting: 'перезапускается (' + c.restarts + ')' + (c.last_exit ? ': ' + c.last_exit : ''),
@@ -785,11 +792,26 @@ async function showLog(c) {
      el('button', { class: 'btn', type: 'button', onclick: () => $('#dlg').close() }, 'Закрыть')]);
   load();
 }
+// Почему канала сейчас нет и что с ним будет дальше.
+function showDown(c) {
+  const d = c.down;
+  const again = !canRun(c) ? 'Все носители канала выключены. Включи хоть один — канал заведётся сразу.'
+    : d.kind === 'wait' ? 'Канал заведётся сам, когда освободится аккаунт под доску' + (d.retry ? ', — около ' + at(d.retry) : '') + '. Не хочешь ждать — выбери ему носители без доски.'
+    : (d.kind === 'carriers' ? 'Выбери каналу другие носители' + (d.retry ? ' — или {{BRAND}} попробует эти же ещё раз, около ' + at(d.retry) + '. Каждая следующая попытка — вдвое позже, но не реже раза в 6 ч' : '')
+      : d.retry ? '{{BRAND}} попробует снова около ' + at(d.retry) : 'Попробуй завести его ещё раз') + '.';
+  openDialog('Канал ' + c.channel + ': ' + DOWN[d.kind], [
+    el('p', { class: 'hint', style: 'margin-top:0' }, 'Юзер ' + (c.user ? c.user + ' · ' : '') + c.short_uuid + '. Канала нет с ' + at(d.since) +
+      (d.at - d.since > 60 ? ', последняя попытка — ' + at(d.at) : '') + '. В подписке у юзера остальные серверы на месте, нет только openflux.'),
+    el('pre', { class: 'log mono', tabindex: '0', 'aria-label': 'Почему канала нет' }, d.why),
+    el('p', { class: 'note' }, again)],
+    [el('button', { class: 'btn', type: 'button', onclick: () => $('#dlg').close() }, 'Закрыть'),
+     el('button', { class: 'btn primary', type: 'button', onclick: () => editCarriers(c) }, 'Выбрать носители')]);
+}
 // Постоянные части вкладки (шапка, подсказка, поиск с фильтрами, таблица): перерисовывается
 // только их содержимое — поле поиска не теряет фокус, пока список каналов обновляется.
 let CH = null;
 const CH_EMPTY = { q: '', status: '', node: '', account: '', carrier: '', board: '' };
-const STATUS_OPTS = [['', 'состояние: все'], ['online', 'online'], ['processing', 'processing'], ['offline', 'offline']];
+const STATUS_OPTS = [['', 'состояние: все'], ['online', 'online'], ['processing', 'processing'], ['offline', 'offline'], ['no_carriers', 'без носителей']];
 const BOARD_OPTS = [['', 'доска: все'], ['open', 'жива'], ['down', 'не на связи'], ['closed', 'закрыта'], ['deleted', 'удалена'], ['unchecked', 'не проверялась'], ['none', 'без доски']];
 // «не на связи» — ядро канала к доске сейчас не подключено, а слежение ничего плохого о ней не знает.
 const boardKey = (c) => (!c.board ? 'none' : c.board.node === 'down' && (!c.board.state || c.board.state === 'open') ? 'down' : c.board.state || 'unchecked');
@@ -823,7 +845,7 @@ function channelMatch(c, f) {
   if (f.status && c.status !== f.status) return false;
   if (f.node && c.node !== f.node) return false;
   if (f.account && c.account !== f.account) return false;
-  if (f.carrier && !(c.carriers || []).includes(f.carrier)) return false;
+  if (f.carrier && !(c.down ? chosen(c) : c.carriers || []).includes(f.carrier)) return false;
   if (f.board && boardKey(c) !== f.board) return false;
   const q = f.q.trim().toLowerCase();
   return !q || [c.user, c.short_uuid, c.channel, c.node, c.account].some((v) => v && String(v).toLowerCase().includes(q));
@@ -833,7 +855,8 @@ function renderChannels() {
   const all = S.channels || [];
   const f = S.chf;
   ui.hint.textContent = 'Канал заводится сам на сверке каждому юзеру из нужного сквада. Снять доступ — в Remnawave (отключить, дать истечь или убрать из сквада): {{BRAND}} снимет канал на ближайшей сверке. Поиск — по имени юзера в Remnawave, shortUuid, каналу, ноде и аккаунту.' +
-    ' «Доска»: «жива» — ядро канала сидит на ней (или она пускает гостей); «не на связи» — ядро к ней не подключено; «удалена» — Яндекс удалил её: канал на ней не работает, пересоздай его.';
+    ' «Доска»: «жива» — ядро канала сидит на ней (или она пускает гостей); «не на связи» — ядро к ней не подключено; «удалена» — Яндекс удалил её: канал на ней не работает, пересоздай его.' +
+    ' «Без носителей» — openflux у юзера сейчас нет: причина — кнопка «почему», выбрать другие носители — в столбце «Носители».';
   fillSelect(ui.sel.status, STATUS_OPTS, 'status');
   fillSelect(ui.sel.node, [['', 'нода: все'], ...distinct(all.map((c) => c.node)).map((n) => [n, n])], 'node');
   fillSelect(ui.sel.account, [['', 'аккаунт: все'], ...distinct(all.map((c) => c.account)).map((a) => [a, a])], 'account');
@@ -855,19 +878,21 @@ function renderChannels() {
     el('tbody', {}, rows.map(channelRow)))));
 }
 function channelRow(c) {
-  const link = el('button', { class: 'btn small', type: 'button' }, 'ссылка');
+  const link = el('button', { class: 'btn small', type: 'button', disabled: !!c.down, title: c.down ? 'канала сейчас нет — и ссылки тоже' : null }, 'ссылка');
   link.addEventListener('click', async () => {
     try { copy((await call('GET', BASE + '/channels/' + encodeURIComponent(c.short_uuid) + '/link')).link, link); }
     catch (e) { fail(e); }
   });
   const busy = c.busy || S.busy.has(c.short_uuid);
-  const redo = el('button', { class: 'btn small', type: 'button', disabled: busy, onclick: () => reprovision(c) }, 'пересоздать');
-  const log = el('button', { class: 'btn small', type: 'button', disabled: !c.node, onclick: () => showLog(c) }, 'журнал');
+  const redo = el('button', { class: 'btn small', type: 'button', disabled: busy,
+    onclick: () => (c.down && !canRun(c) ? editCarriers(c) : reprovision(c)) }, c.down ? 'завести' : 'пересоздать');
+  const log = c.down ? el('button', { class: 'btn small', type: 'button', onclick: () => showDown(c) }, 'почему')
+    : el('button', { class: 'btn small', type: 'button', disabled: !c.node, onclick: () => showLog(c) }, 'журнал');
   return el('tr', {},
     el('td', {}, el('div', { class: 'who' }, c.user ? el('b', {}, c.user) : '', pill(c.short_uuid, 'c1 mono'))),
     el('td', {}, pill(c.channel, 'c2 mono')),
     el('td', {}, c.node ? pill(c.node, 'c3') : pill('—', 'muted')),
-    el('td', {}, c.account ? pill(c.account, 'c4') : pill('общий из env', 'muted')),
+    el('td', {}, c.account ? pill(c.account, 'c4') : pill(c.down ? '—' : 'общий из env', 'muted')),
     el('td', {}, carriersCell(c, busy)),
     el('td', {}, boardCell(c)),
     el('td', {}, stateCell(c)),
@@ -948,12 +973,12 @@ function boardCell(c) {
     el('span', { class: 'small' }, b.created ? 'живёт ' + dur(Date.now() / 1000 - b.created) : seen));
 }
 async function reprovision(c) {
-  const ok = await confirmBox('Пересоздать канал ' + (c.user ? c.user + ' (' + c.short_uuid + ')' : c.short_uuid) + '?',
+  const ok = c.down || await confirmBox('Пересоздать канал ' + (c.user ? c.user + ' (' + c.short_uuid + ')' : c.short_uuid) + '?',
     'Канал снимется с ноды и заведётся заново: новые доска, документ и комнаты, новый ключ. У юзера сменится ссылка — подтянется со следующим обновлением подписки.', 'Пересоздать');
   if (!ok) return;
   try { await call('POST', BASE + '/channels/' + encodeURIComponent(c.short_uuid) + '/reprovision'); }
   catch (e) { return fail(e); }
-  toast('Пересоздаю канал ' + c.short_uuid, 'good');
+  toast((c.down ? 'Завожу канал ' : 'Пересоздаю канал ') + c.short_uuid, 'good');
   await watchBusy(c.short_uuid);
 }
 // Ждём, пока канал заведётся заново (строки нет или она занята — ещё заводится).
@@ -964,7 +989,9 @@ async function watchBusy(su) {
       await new Promise((res) => setTimeout(res, 3000));
       await loadChannels();
       const row = (S.channels || []).find((x) => x.short_uuid === su);
-      if (row && !row.busy) break;
+      if (!row || row.busy) continue;
+      if (row.down) toast('Канал ' + su + ': ' + DOWN[row.down.kind] + (canRun(row) ? ' — причина по кнопке «почему»' : ''), row.down.kind === 'wait' || !canRun(row) ? 'good' : 'critical');
+      break;
     }
   } catch (e) { fail(e); }
   finally { S.busy.delete(su); if (S.tab === 'channels') renderChannels(); loadSummary().catch(() => {}); }
@@ -991,6 +1018,12 @@ function carrierSwitches(selected, onchange) {
 }
 const sameList = (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []);
 function carriersCell(c, busy) {
+  if (c.down) {
+    const what = canRun(c) ? 'выбрано: ' + (carrierNames(chosen(c)) || 'только direct') : 'все выключены';
+    return el('button', { class: 'pill muted', type: 'button', disabled: busy, title: 'Канала сейчас нет; ' + what + (c.own_carriers ? ' (свои)' : ' (по умолчанию)') + '\nНажми — выбрать носители',
+      'aria-label': 'Носители канала ' + c.short_uuid + ': канала нет, ' + what, onclick: () => editCarriers(c) },
+      'нет · ' + what, el('span', { 'aria-hidden': 'true' }, '✎'));
+  }
   if (!c.carriers) return pill('—', 'muted', 'ссылка канала не разобралась');
   const want = c.own_carriers || S.defaultCarriers || [];
   const lines = ['В канале: ' + (carrierNames(c.carriers) || 'только direct'),
@@ -1015,26 +1048,31 @@ function editCarriers(c) {
     const want = useDef.checked ? def : sw.picked();
     const own = useDef.checked ? null : want;
     const nothing = (own == null) === (c.own_carriers == null) && sameList(own, c.own_carriers) && sameList(want, cur);
-    apply.disabled = nothing || (!want.length && !direct);
-    note.textContent = !want.length && !direct ? 'Без direct каналу нужен хоть один носитель.'
-      : nothing ? 'Канал уже такой.'
-      : 'Канал пересоздастся с: ' + (carrierNames(want) || 'только direct') + '. Новые ' + (want.includes('boards') ? 'доска / ' : '') + 'документ / комнаты и новый ключ — ссылка у юзера сменится со следующим обновлением подписки.' +
-        (want.some((x) => x === 'cupsonline' || x === 'avito') ? ' cups и Авито лучше всего работают со свежим ядром на ноде и в приложении (фиксы от 17.11).' : '');
+    const off = !want.length && !direct;  // ни одного носителя: канал снимется, но останется в списке
+    apply.disabled = nothing || (off && useDef.checked);
+    apply.textContent = off ? 'Выключить все' : c.down ? 'Завести с ними' : 'Пересоздать с ними';
+    note.textContent = off && useDef.checked ? 'По умолчанию не выбрано ни одного носителя — выбери их здесь или в «Настройках».'
+      : nothing ? (off ? 'Все носители и так выключены.' : 'Канал уже такой.')
+      : off ? 'Канал снимется с ноды и останется в списке без носителей: openflux у юзера не будет, пока не включишь хоть один.'
+      : (c.down ? 'Канал заведётся с: ' : 'Канал пересоздастся с: ') + (carrierNames(want) || 'только direct') + '. Новые ' + (want.includes('boards') ? 'доска / ' : '') + 'документ / комнаты и новый ключ — ссылка у юзера сменится со следующим обновлением подписки.' +
+        (want.includes('cupsonline') ? ' cups лучше всего работает со свежим ядром на ноде и в приложении.' : '') +
+        (!want.includes('avito') ? '' : want.length > 1 ? ' Авито сейчас комнат не даёт — канал пойдёт без него.' : ' Авито сейчас комнат не даёт, и канал останется без носителей: выбери ещё что-нибудь.');
   };
   const sw = carrierSwitches(c.own_carriers || def, update);
   useDef.addEventListener('change', update);
   update();
   apply.addEventListener('click', async () => {
     apply.disabled = true;
+    const own = useDef.checked ? null : sw.picked();
     try {
-      await call('PUT', BASE + '/channels/' + encodeURIComponent(c.short_uuid) + '/carriers', { carriers: useDef.checked ? null : sw.picked() });
+      await call('PUT', BASE + '/channels/' + encodeURIComponent(c.short_uuid) + '/carriers', { carriers: own });
     } catch (e) { update(); return fail(e); }
     $('#dlg').close();
-    toast('Пересоздаю канал ' + c.short_uuid + ' с новыми носителями', 'good');
+    toast((own && !own.length && !direct ? 'Выключаю носители канала ' : c.down ? 'Завожу канал ' : 'Пересоздаю канал ') + c.short_uuid, 'good');
     await watchBusy(c.short_uuid);
   });
   openDialog('Носители канала ' + c.short_uuid, [
-    el('p', { class: 'hint', style: 'margin-top:0' }, 'Сейчас в канале: ' + (carrierNames(cur) || 'только direct') +
+    el('p', { class: 'hint', style: 'margin-top:0' }, (c.down ? 'Канала сейчас нет: ' + DOWN[c.down.kind] : 'Сейчас в канале: ' + (carrierNames(cur) || 'только direct')) +
       '. Трафик идёт по живому носителю с наивысшим приоритетом, остальные — запасные.'),
     el('label', { class: 'check' }, useDef, 'Как по умолчанию: ' + (carrierNames(def) || 'только direct') + ' (меняется в «Настройках»)'),
     sw.node, note],

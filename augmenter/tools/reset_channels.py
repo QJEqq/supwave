@@ -66,6 +66,9 @@ async def main() -> None:
     users = sorted(store.keys())
     mine = {p._channel(su) for su in users}
     print(f"склад: {len(users)} юзер(ов): " + (", ".join(f"{su} → {p._channel(su)}" for su in users) or "—"))
+    down = store.down()
+    if down:
+        print(f"не завелись: {len(down)}: " + ", ".join(f"{su} ({rec['why'][:80]})" for su, rec in down.items()))
     for name, chans in (await listing(src)).items():
         print(f"{name}: {len(chans)} канал(ов): "
               + (", ".join(ch + ("" if ch in mine else " (не из склада)") for ch in chans) or "—"))
@@ -80,6 +83,8 @@ async def main() -> None:
             print(f"  - {su}: канал {p._channel(su)} снят")
         except Exception as error:  # канала уже нет — не беда
             print(f"  ! {su}: {error}")
+        store.delete(su)
+    for su in down:  # прошлые неудачи забываем: после рестарта пробуем всех сразу
         store.delete(su)
     for name, chans in (await listing(src)).items():  # остатки, которых нет в складе
         remove = next(r for n, _, r in src if n == name)
