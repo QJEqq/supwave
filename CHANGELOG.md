@@ -4,7 +4,7 @@
 
 Первый выпуск с номером: до него Supwave обновляли просто по ветке `main`.
 
-**Обновляй всё вместе:** Supwave — командой из [README](README.md#обновление), ядро на ноды он
+**Обновляй всё вместе:** Supwave — командой из [README](https://github.com/QJEqq/supwave#обновление), ядро на ноды он
 разошлёт сам, а на телефон нужна [Avaca 1.0.5](https://github.com/QJEqq/avaca/releases). У cups
 новый формат сообщений, и ядро OpenFlux
 [`v0.17.1-avaca.1`](https://github.com/QJEqq/OpenFlux/releases/tag/v0.17.1-avaca.1) нужно на обеих
