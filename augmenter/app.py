@@ -590,7 +590,7 @@ def _carriers_body(body, empty_ok: bool = False) -> list[str]:
 
 @app.put(ADMIN_PREFIX + "/channels/{short_uuid}/carriers")
 async def admin_channel_carriers(short_uuid: str, request: Request):
-    """Свои носители канала: {carriers: [boards|vyandex|cupsonline|avito, …]} или
+    """Свои носители канала: {carriers: [boards|telemost|vyandex|cupsonline|avito, …]} или
     {carriers: null} — как по умолчанию. Канал пересоздаётся с ними (новая ссылка
     уйдёт юзеру со следующей подпиской). {carriers: []} — выключить все: канал снимется с
     ноды и останется в списке без носителей."""

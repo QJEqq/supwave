@@ -67,14 +67,18 @@ NODE_MODE = os.getenv("OPENFLUX_NODE_MODE", "l3")
 
 # Приоритеты носителей канала. Сессия шлёт весь трафик через ЖИВОЙ носитель с
 # наивысшим приоритетом (скорость не учитывается), так что порядок решает, кто
-# везёт: direct, пока доходит → доска → cups.online → Авито → волга. По замерам
+# везёт: direct, пока доходит → Телемост → доска → cups.online → Авито → волга. По замерам
 # (2026-11-17): доска ~80 КБ/с, cups ~70 КБ/с (лимит cups.online — на адрес ноды,
-# общий для её каналов), Авито ~24 КБ/с, волга 4–6 КБ/с. Одни и те же числа уходят
-# И в node.conf экзита (priority_<тип>= в копии node-install.sh / агенту), И в
-# ссылку клиента (oflink --priorities) — стороны совпадают.
-PRIORITY_TYPES = ("direct", "boards", "cupsonline", "avito", "vyandex")  # что понимает копия node-install.sh
-_NAMES = {"boards": "доска", "vyandex": "волга", "cupsonline": "cups", "avito": "авито"}  # как в морде
-DEFAULT_PRIORITIES = {"direct": 100, "boards": 70, "cupsonline": 60, "avito": 55, "vyandex": 50}
+# общий для её каналов), Авито ~24 КБ/с, волга 4–6 КБ/с. Телемост — ~1,5 МБ/с по замерам
+# авторов OpenFlux, своих ещё нет. Одни и те же числа уходят И в node.conf экзита
+# (priority_<тип>= в копии node-install.sh / агенту), И в ссылку клиента (oflink
+# --priorities) — стороны совпадают.
+PRIORITY_TYPES = ("direct", "telemost", "boards", "cupsonline", "avito", "vyandex")  # что понимает копия node-install.sh
+_NAMES = {"boards": "доска", "telemost": "телемост", "vyandex": "волга", "cupsonline": "cups",
+          "avito": "авито"}  # как в морде
+DEFAULT_PRIORITIES = {"direct": 100, "telemost": 80, "boards": 70, "cupsonline": 60, "avito": 55, "vyandex": 50}
+# Носители, которые заводятся на аккаунте Яндекса из пула (остальные — анонимно).
+ON_ACCOUNT = {"boards", "telemost", "vyandex"}
 
 # direct = прямой TCP на порт ноды. По умолчанию ВЫКЛЮЧЕН: на каждый канал — свой
 # открытый нестандартный порт, а много таких портов сразу выдают ноду ТСПУ. Без
@@ -135,11 +139,12 @@ def _channel(short_uuid: str) -> str:
     return "u" + hashlib.sha1(short_uuid.encode()).hexdigest()[:16]
 
 
-# Канал = выбранные в морде носители (settings.carriers_for): boards + volga
-# (vyandex) на аккаунте пула, комнаты cups.online и Авито (анонимно), + direct.
-# Доску и док провиженер создаёт пер-юзер на аккаунтах пула; env ниже — фоллбэк,
-# когда пул пуст (одна общая доска/док на все каналы). Читаем ЛЕНИВО (не при
-# импорте): контейнер мог стартовать раньше, чем проставили env.
+# Канал = выбранные в морде носители (settings.carriers_for): boards, встреча Телемоста и
+# volga (vyandex) на аккаунте пула, комнаты cups.online и Авито (анонимно), + direct.
+# Доску, встречу и док провиженер создаёт пер-юзер на аккаунтах пула; env ниже — фоллбэк,
+# когда пул пуст (одна общая доска/док на все каналы). Общей встречи не бывает: она
+# рассчитана на одного клиента. Читаем ЛЕНИВО (не при импорте): контейнер мог стартовать
+# раньше, чем проставили env.
 def _doc_transports() -> list:
     """Общие доска/volga-док из env: OPENFLUX_BOARDS_DOC / OPENFLUX_VOLGA_DOC."""
     out = []
@@ -350,15 +355,16 @@ def _volga_url(url: str) -> str:
 # Упакованный список комнат cups.online / Авито — как valid_rooms в node-install.sh.
 _ROOMS_OK = re.compile(r"[A-Za-z0-9_-]{8,4096}")
 
-# Те же регэкспы, что valid_boards / valid_url в node-install.sh.
+# Те же регэкспы, что valid_boards / valid_telemost / valid_url в node-install.sh.
 _DOC_OK = {
     "boards": re.compile(r"https://boards\.yandex\.ru/whiteboard/\?hash=[0-9a-f]{32}"),
+    "telemost": re.compile(r"https://telemost\.yandex\.ru/j/[0-9]{6,32}"),
     "vyandex": re.compile(r"https://(docs|disk)\.yandex\.(ru|com|by|kz|uz)/edit/d/[A-Za-z0-9_-]{16,200}(\?source=docs)?"),
 }
 
 
 def _doc_ok(ttype: str, url: str) -> bool:
-    """Доску/док берём в канал, только если node-install.sh примет URL.
+    """Доску/встречу/док берём в канал, только если node-install.sh примет URL.
 
     Кривой URL роняет apply ЦЕЛИКОМ (канал не встаёт даже на direct), а reconcile
     повторяет заход и каждый раз создаёт на аккаунте новую доску + док. Поэтому
@@ -389,11 +395,11 @@ def _rekey_cookies(store_b64: str, url: str) -> str:
 
 
 async def _make_doc(method: str, cookies: str, name: str = "") -> tuple[str, str]:
-    """Создать boards-доску / volga-док на ОПЕРАТОРСКОМ аккаунте через core
-    --node-wizard. → (URL, "") или ("", текст ошибки) — best-effort, канал без неё;
+    """Создать boards-доску / встречу Телемоста / volga-док на ОПЕРАТОРСКОМ аккаунте через
+    core --node-wizard. → (URL, "") или ("", текст ошибки) — best-effort, канал без неё;
     по тексту ошибки провиженер узнаёт бан аккаунта (boards_health).
 
-    method: "createBoard" | "createVolgaDoc". cookies — base64 cookie-store ядра
+    method: "createBoard" | "createTelemost" | "createVolgaDoc". cookies — base64 cookie-store ядра
     (вход оператора), уходит в визард ТОЛЬКО через stdin (не в argv/лог). Что
     создалось и почему не вышло — пишем в лог, иначе причину не поймать.
     """
@@ -401,6 +407,23 @@ async def _make_doc(method: str, cookies: str, name: str = "") -> tuple[str, str
     if name:
         params["name"] = name
     return await _wizard_try(method, params, "url")
+
+
+async def _make_telemost(acc: accounts.Account) -> tuple[str, str]:
+    """Встреча Телемоста под канал — на его аккаунте. → (ссылка, "") или ("", почему нет).
+
+    Вход нужен только чтобы создать её: и нода, и телефон заходят по ссылке гостями, куки
+    на ноду не уходят. Телемост не увидел вход (HTTP 401) — переспрашиваем Доски: если не
+    видят и они, куки протухли, и это записывается в пул. Иначе провижн брал бы этот же
+    аккаунт снова и снова: каналу без доски больше некому это заметить."""
+    url, why = await _make_doc("createTelemost", acc.cookies)
+    if not url and boards_health.telemost_signed_out(why) and (jar := watch._jar(acc.cookies)):
+        state = boards_health.account_state(*await asyncio.to_thread(boards_health.init_csrf, jar))
+        if state == boards_health.SIGNED_OUT:
+            accounts.set_boards_state(acc.id, state)
+            print(f"[provision] аккаунт #{acc.id} «{acc.label or '—'}»: входа не видят ни Телемост, ни Доски — "
+                  "перезалей куки", flush=True)
+    return url, why
 
 
 # Пар комнат Авито на канал (полос: tx + rx). Авито пускает 10 WebSocket-рукопожатий
@@ -495,11 +518,12 @@ async def _account_for_channel(want) -> tuple[accounts.Account | None, str, str]
     не берётся, пока слежение не увидит, что его снова пускают, — и берётся следующий,
     до ACCOUNT_TRIES аккаунтов на канал. 403 и без входа — отказ адресу панели, а не
     аккаунту: аккаунты не трогаем. Остальные сбои (сеть, таймаут, капча, «гостей не
-    пускает») аккаунт не трогают: как и раньше, канал заводится без доски, а документ — на
-    этом же аккаунте. Доски не вышло, а документ нужен — он заводится на аккаунте, в
-    котором есть вход (отказ Досок Документам не мешает). Аккаунта нет вовсе → None,
-    и провижн берёт общие доску/док из env. Годные под доску есть, но все на паузе между
-    досками (в том числе после отказа предыдущего) → Deferred: канал подождёт.
+    пускает») аккаунт не трогают: как и раньше, канал заводится без доски, а встреча и
+    документ — на этом же аккаунте. Доски не вышло, а нужна встреча или документ — они
+    заводятся на аккаунте, в котором есть вход (отказ Досок Телемосту и Документам не
+    мешает). Аккаунта нет вовсе → None, и провижн берёт общие доску/док из env. Годные под
+    доску есть, но все на паузе между досками (в том числе после отказа предыдущего) →
+    Deferred: канал подождёт.
     → (аккаунт или None, URL доски или "", почему доски нет)."""
     tried, what = 0, ""
     while "boards" in want and tried < ACCOUNT_TRIES:
@@ -533,10 +557,11 @@ async def _account_for_channel(want) -> tuple[accounts.Account | None, str, str]
         else:
             what = f"Доски отказали подряд аккаунтам: {tried}"
         print(f"[provision] {what} — что с пулом, видно во вкладке «Пул»", flush=True)
-    acc = accounts.pick(need_boards=False) if "vyandex" in want else None
+    rest = [_NAMES[t] for t in want if t in ON_ACCOUNT and t != "boards"]
+    acc = accounts.pick(need_boards=False) if rest else None
     if acc is not None:
         if "boards" in want:
-            print(f"[provision] канал без доски, документ — на аккаунте #{acc.id} «{acc.label or '—'}»", flush=True)
+            print(f"[provision] канал без доски, {' и '.join(rest)} — на аккаунте #{acc.id} «{acc.label or '—'}»", flush=True)
         return acc, "", what
     print("[provision] в пуле нет годного аккаунта — беру общие доску/док из env (если заданы)", flush=True)
     return None, "", what
@@ -659,7 +684,7 @@ async def _provision_real(short_uuid: str) -> str:
         await _plan_fresh(node, channel)
 
     # 2) Носители канала — что выбрано в морде (want); direct добавят агент /
-    #    node-install.sh и oflink сами. Доску и док создаём на самом ненагруженном
+    #    node-install.sh и oflink сами. Доску, встречу и док создаём на самом ненагруженном
     #    годном аккаунте пула (создание требует вход; аккаунт берём, только если
     #    выбран носитель Яндекса); если Доски ему отказали, канал идёт на следующий,
     #    а отказ записывается в пул (_account_for_channel). Пул пуст → общие доска/док из env.
@@ -669,19 +694,23 @@ async def _provision_real(short_uuid: str) -> str:
     why: dict = {}  # носитель → почему не создался: не выйдет ни одного — это и будет причиной
     cookies = ""
     acc = None
-    if "boards" in want or "vyandex" in want:
+    if ON_ACCOUNT & set(want):
         acc, board_url, why["boards"] = await _account_for_channel(want)
         if acc is None:
-            why["vyandex"] = "в пуле нет годного аккаунта"
+            why["telemost"] = why["vyandex"] = "в пуле нет годного аккаунта"
         else:
             if "boards" in want and _doc_ok("boards", board_url):
                 transports.append({"type": "boards", "url": board_url})
+            if "telemost" in want:
+                meeting, why["telemost"] = await _make_telemost(acc)
+                if _doc_ok("telemost", meeting):
+                    transports.append({"type": "telemost", "url": meeting})
             if "vyandex" in want:
                 volga_url, why["vyandex"] = await _make_doc("createVolgaDoc", acc.cookies)
                 volga_url = _volga_url(volga_url)
                 if _doc_ok("vyandex", volga_url):
                     transports.append({"type": "vyandex", "url": volga_url})
-                    # куки нужны только volga-экзиту (входит по URL дока); boards — гостем
+                    # куки нужны только volga-экзиту (входит по URL дока); доска и встреча — гостем
                     cookies = _rekey_cookies(acc.cookies, volga_url)
             if transports:
                 accounts.bind(short_uuid, acc.id)

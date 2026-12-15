@@ -331,14 +331,17 @@ const KEY = 'augmenter.token';
 const BASE = location.pathname.replace(/\/+$/, '');
 const S = { token: '', summary: null, nodes: null, channels: null, accounts: null, log: [], logFilter: '', tab: 'nodes', busy: new Set(),
   redo: null, chf: { q: '', status: '', node: '', account: '', carrier: '', board: '' } };
-const NAMES = { boards: 'доска', vyandex: 'волга', cupsonline: 'cups', avito: 'авито', direct: 'direct' };
+const NAMES = { boards: 'доска', telemost: 'телемост', vyandex: 'волга', cupsonline: 'cups', avito: 'авито', direct: 'direct' };
 // Носители, которые можно включать каналу (порядок — как в settings.CARRIERS): подпись и чем платим.
 const CARRIERS = [
   ['boards', 'доска', 'Яндекс Доски · самый быстрый, хватает на YouTube 1080p · доска на аккаунте пула'],
+  ['telemost', 'телемост', 'Яндекс Телемост · проба: у авторов OpenFlux до 1,5 МБ/с · встреча на аккаунте пула; звонок идёт всё время, ~45 МБ в час и без дела'],
   ['vyandex', 'волга', 'Яндекс Документы · 4–6 КБ/с · документ и вход аккаунта пула'],
   ['cupsonline', 'cups', 'cups.online · ~70 КБ/с · анонимные комнаты; лимит сервиса — на адрес ноды, общий для её каналов'],
   ['avito', 'авито', 'Avito Code · новые каналы не поднимет: комнаты с декабря 2026 создают только сотрудники Авито после входа'],
 ];
+// Что у пересозданного канала будет новым, по носителям.
+const FRESH = { boards: 'доска', telemost: 'встреча', vyandex: 'документ', cupsonline: 'комнаты cups', avito: 'комнаты Авито' };
 // Канала сейчас нет (c.down): почему. Из списка он не пропадает — ему можно выбрать другие носители.
 const DOWN = { carriers: 'без носителей', wait: 'ждёт доску', error: 'не завёлся' };
 const carrierNames = (list) => (list || []).map((x) => NAMES[x] || x).join(' · ');
@@ -1054,8 +1057,9 @@ function editCarriers(c) {
     note.textContent = off && useDef.checked ? 'По умолчанию не выбрано ни одного носителя — выбери их здесь или в «Настройках».'
       : nothing ? (off ? 'Все носители и так выключены.' : 'Канал уже такой.')
       : off ? 'Канал снимется с ноды и останется в списке без носителей: openflux у юзера не будет, пока не включишь хоть один.'
-      : (c.down ? 'Канал заведётся с: ' : 'Канал пересоздастся с: ') + (carrierNames(want) || 'только direct') + '. Новые ' + (want.includes('boards') ? 'доска / ' : '') + 'документ / комнаты и новый ключ — ссылка у юзера сменится со следующим обновлением подписки.' +
+      : (c.down ? 'Канал заведётся с: ' : 'Канал пересоздастся с: ') + (carrierNames(want) || 'только direct') + '. Новое: ' + [...want.map((x) => FRESH[x]).filter(Boolean), 'ключ'].join(', ') + ' — ссылка у юзера сменится со следующим обновлением подписки.' +
         (want.includes('cupsonline') ? ' cups лучше всего работает со свежим ядром на ноде и в приложении.' : '') +
+        (want.includes('telemost') ? ' Телемосту нужна Avaca с тем же ядром, что на ноде: старая ' + (want.length > 1 ? 'пойдёт по остальным носителям.' : 'по нему не подключится.') : '') +
         (!want.includes('avito') ? '' : want.length > 1 ? ' Авито сейчас комнат не даёт — канал пойдёт без него.' : ' Авито сейчас комнат не даёт, и канал останется без носителей: выбери ещё что-нибудь.');
   };
   const sw = carrierSwitches(c.own_carriers || def, update);

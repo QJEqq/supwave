@@ -27,10 +27,10 @@ ENV_LINK_NAME = os.getenv("OPENFLUX_LINK_NAME", "").strip()
 # По умолчанию — Avaca: её User-Agent «Avaca/… (Android …) AVACA-Pod».
 ENV_UA = [m.strip() for m in os.getenv("POD_UA_MARKER", "AVACA-Pod").split(",") if m.strip()]
 
-# Носители, которые канал может везти (direct — отдельно, OPENFLUX_DIRECT). Доска и
-# волга — на аккаунте Яндекса из пула; комнаты cups.online и Авито — анонимные,
-# аккаунт им не нужен. Порядок здесь — порядок показа и записи.
-CARRIERS = ("boards", "vyandex", "cupsonline", "avito")
+# Носители, которые канал может везти (direct — отдельно, OPENFLUX_DIRECT). Доска,
+# встреча Телемоста и волга — на аккаунте Яндекса из пула; комнаты cups.online и Авито —
+# анонимные, аккаунт им не нужен. Порядок здесь — порядок показа и записи.
+CARRIERS = ("boards", "telemost", "vyandex", "cupsonline", "avito")
 
 
 def clean_carriers(raw) -> list[str]:

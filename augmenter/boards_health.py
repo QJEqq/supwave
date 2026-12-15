@@ -182,6 +182,12 @@ def verdict_from_wizard(error: str) -> str | None:
     return state if state in (REFUSED, SIGNED_OUT) else None
 
 
+def telemost_signed_out(error: str) -> bool:
+    """Телемост не видит вход в аккаунт: ядро (createTelemost) пишет «не удалось создать
+    встречу Телемоста: Телемост не видит вход в аккаунт: API returned status 401: …»."""
+    return "встречу Телемоста" in (error or "") and "status 401" in error
+
+
 def address_ok_status(status: int) -> bool | None:
     """Статус init-csrf БЕЗ кук → True: Доски с этого адреса отвечают как обычно (HTTP 200,
     код 201), значит 403/210 по кукам — отказ аккаунту; False: 403 и без входа —
