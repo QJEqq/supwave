@@ -125,13 +125,20 @@ a { color: var(--accent); }
 
 /* шапка */
 .top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: space-between; }
-.top .meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.top .meta { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { display: inline-flex; align-items: center; padding: 2px 10px; border-radius: 999px; font-size: 12px; line-height: 18px; color: var(--ink-2);
   background: color-mix(in srgb, var(--muted) 10%, transparent); border: 1px solid color-mix(in srgb, var(--muted) 38%, transparent); overflow-wrap: anywhere; }
-.brand { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
+.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .brand > svg { flex: none; width: 40px; height: 40px; }
 .brand.big { flex-direction: column; align-items: flex-start; gap: 10px; margin-bottom: 4px; }
 .brand.big > svg { width: 60px; height: 60px; }
+.top .acts { display: flex; align-items: center; gap: 14px; margin-left: auto; }
+/* канал проекта; красная точка — вышла версия новее */
+.tg { position: relative; display: block; border-radius: 50%; }
+.tg svg { display: block; width: 32px; height: 32px; }
+.tg:hover svg { filter: brightness(1.08); }
+.tg.new::after { content: ""; position: absolute; top: -3px; right: -3px; width: 10px; height: 10px; border-radius: 50%;
+  background: #ff3b30; border: 2px solid var(--page); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin: 16px 0 8px; }
 .tile { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; min-width: 0; }
 .tile .label { color: var(--ink-2); font-size: 12.5px; }
@@ -145,7 +152,7 @@ a { color: var(--accent); }
 
 /* вкладки */
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--hair); margin: 18px 0 14px; overflow-x: auto; }
-.tabs button { appearance: none; border: 0; background: none; color: var(--ink-2); font: inherit; padding: 8px 12px; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
+.tabs button { appearance: none; border: 0; background: none; color: var(--ink-2); font: inherit; padding: 8px 12px; cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap; }
 .tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
 .tabs button:hover { color: var(--ink); }
 .bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
@@ -303,8 +310,12 @@ button.pill:hover { background: color-mix(in srgb, var(--h) 22%, transparent); }
 
 <div id="app" class="wrap" hidden>
   <div class="top">
-    <div class="brand">{{LOGO_TOP}}<div><h1>{{BRAND_HTML}}</h1><div id="meta" class="meta"></div></div></div>
-    <button id="logout" class="btn" type="button">Выйти</button>
+    <div class="brand">{{LOGO_TOP}}<h1>{{BRAND_HTML}}</h1></div>
+    <div class="acts">
+      <a id="tg" class="tg" href="https://t.me/AVACApod" target="_blank" rel="noopener noreferrer"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="11.5" fill="#fff"/><path fill="#2aabee" d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/></svg></a>
+      <button id="logout" class="btn" type="button">Выйти</button>
+    </div>
+    <div id="meta" class="meta"></div>
   </div>
   <div id="tiles" class="tiles" aria-live="polite"></div>
   <div class="tabs" role="tablist">
@@ -585,7 +596,12 @@ function renderTop() {
   if (!s) return;
   const prios = Object.entries(s.priorities || {}).filter(([k]) => k !== 'error').sort((a, b) => b[1] - a[1])
     .map(([k, v]) => (NAMES[k] || k) + ' ' + v).join(' → ');
-  const chips = ['режим ' + s.node_mode, s.direct ? 'с direct' : 'без direct'];
+  const v = s.version, tg = $('#tg');
+  tg.classList.toggle('new', !!v.new);
+  tg.title = v.new ? 'Вышла версия ' + v.new + ', у тебя ' + v.current + '. Что нового и что обновлять — в Telegram-канале'
+    : 'Telegram-канал проекта: новости и обновления';
+  tg.setAttribute('aria-label', tg.title);
+  const chips = ['версия ' + v.current + (v.new ? ' · вышла ' + v.new : ''), 'режим ' + s.node_mode, s.direct ? 'с direct' : 'без direct'];
   if (prios) chips.push(prios);
   const sq = s.squads || {};
   chips.push('openflux → ' + (sq.mode === 'all' ? 'всем активным' : (sq.names && sq.names.length ? sq.names.join(', ') : 'никому')));

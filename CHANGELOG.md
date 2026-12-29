@@ -1,5 +1,26 @@
 # Изменения
 
+## 1.3.0 — 2026-12-30
+
+Обновить нужно только Supwave — командой из [README](https://github.com/QJEqq/supwave#обновление). Ядро и
+приложение те же, что в 1.1.0.
+
+- **Значок Telegram в шапке веб-морды** ведёт в канал проекта. Вышла версия новее твоей — на нём
+  загорается красная точка и горит, пока не обновишь Supwave. Приложение, ноды и панель держатся на
+  одном ядре: если панель отстала, канал с новым приложением может не подняться.
+- Про новую версию каждая панель узнаёт сама: раз в час спрашивает у GitHub, какой релиз Supwave
+  последний. GitHub видит при этом то же, что при `git pull`, — адрес сервера. Выключить —
+  `UPDATE_CHECK=off` в `.env`.
+- В шапке видно, какая версия Supwave стоит.
+- Справа от вкладок больше нет лишних стрелок прокрутки.
+
+---
+
+A Telegram icon in the header of the admin page leads to the project's channel. When a newer version of
+Supwave is out, a red dot appears on it and stays until the panel is updated. Each panel asks GitHub for
+the latest release once an hour; `UPDATE_CHECK=off` turns that off. The header also shows the version of
+the panel. Update only Supwave.
+
 ## 1.2.0 — 2026-12-29
 
 Обновить нужно только Supwave — командой из [README](https://github.com/QJEqq/supwave#обновление). Ядро и

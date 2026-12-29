@@ -42,6 +42,7 @@ import reconcile
 import remnawave
 import settings
 import store
+import updates
 import watch
 
 journal.install()  # хвост наших строк журнала — для веб-морды (/admin/log)
@@ -80,6 +81,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(reconcile.loop()),  # сверка в фоне (no-op при RECONCILE_MODE=off)
         asyncio.create_task(watch.loop()),  # слежение за Досками (спит, пока интервал 0)
         asyncio.create_task(cleanup.loop()),  # удаление ненужных досок и документов с аккаунтов
+        asyncio.create_task(updates.loop()),  # не вышла ли новая версия (точка у значка Telegram)
     ]
     yield
     for task in tasks:
@@ -335,6 +337,7 @@ async def admin_summary(request: Request):
         "channels_down": dict(Counter(rec["kind"] for rec in store.down().values())),
         "channels_paused": len(store.paused()),
         "cleanup": cleanup.stats(),
+        "version": updates.state(),
         "core": (await asyncio.to_thread(provisioner.core_sha))[:12],
     }
 
