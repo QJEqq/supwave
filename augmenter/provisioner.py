@@ -26,9 +26,11 @@ from asyncio.subprocess import PIPE
 
 import accounts
 import boards_health
+import cleanup
 import nodeapi
 import nodes
 import settings
+import store
 import watch
 
 STUB = os.getenv("PROVISION_MODE", "stub") == "stub"
@@ -184,14 +186,59 @@ async def provision(short_uuid: str) -> str:
     return await _provision_real(short_uuid)
 
 
+class Stale(RuntimeError):
+    """Прежним канал с паузы не вернуть (в тексте — почему): его надо завести заново."""
+
+
+async def resume(short_uuid: str, link: str) -> str:
+    """Вернуть канал с паузы: link — его ссылка до неё. Ключ и носители те же, поэтому и
+    ссылка выйдет та же — новую телефону ждать не нужно. → ссылка."""
+    if STUB:
+        return link
+    channel = _channel(short_uuid)
+    cfg = store.link_cfg(link) or {}
+    was = [t for t in cfg.get("transports") or [] if isinstance(t, dict) and t.get("type") in PRIORITY_TYPES]
+    transports = [{"type": t["type"], "url": t["url"]} for t in was if t["type"] != "direct" and t.get("url")]
+    if not cfg.get("secret") or not (transports or DIRECT):
+        raise Stale("ссылка канала не разобралась")
+    url = {t["type"]: t["url"] for t in transports}
+    if (board := boards_health.board_hash(url.get("boards"))):
+        seen = await asyncio.to_thread(boards_health.guest_check, board)
+        if boards_health.board_state(*seen) == boards_health.DELETED:
+            raise Stale("доски канала больше нет")
+        await asyncio.sleep(watch.GAP)  # вернуться могли сразу многие
+    cookies = ""
+    if "vyandex" in url:  # на ноду — куки аккаунта, какие они сейчас: за время паузы их могли перезалить
+        acc = accounts.current(accounts.bound_acc(short_uuid))
+        if acc is not None:
+            cookies = _rekey_cookies(acc.cookies, url["vyandex"])
+        elif url["vyandex"] == _volga_url(os.getenv("OPENFLUX_VOLGA_DOC", "").strip()) and _yandex_cookies():
+            cookies = _rekey_cookies(_yandex_cookies(), url["vyandex"])
+        elif len(url) == 1 and not DIRECT:
+            raise Stale("аккаунта с документом канала в пуле больше нет")
+    prios = {"direct": _priorities()["direct"]} if DIRECT else {}
+    prios.update((t["type"], t["priority"]) for t in was
+                 if isinstance(t.get("priority"), int) and (DIRECT or t["type"] != "direct"))
+    agent, host, where = await _place(channel, nodes.bound(short_uuid))
+    link = await _start(short_uuid, agent, host, cfg["secret"], transports, prios, cookies)
+    print(f"[provision] {short_uuid}: канал {channel} = {'+'.join(url) or 'direct'} — вернулся с паузы, {where}", flush=True)
+    return link
+
+
 async def deprovision(short_uuid: str) -> None:
-    # Вернём ёмкость операторскому аккаунту канала (если он был из пула). Сами
-    # доки на Диске оператора пока остаются — авто-чистку (mpfs delete) добавим
-    # отдельно; release не зависит от доступности ноды.
+    """Снять канал насовсем: с ноды — сейчас, а доску и документ с его аккаунта удалит уборка
+    (cleanup). Нода не ответила — исключение, и всё остаётся за каналом: можно повторить."""
+    await off_node(short_uuid)
     aid = accounts.bound_acc(short_uuid)
     if aid is not None:
+        cleanup.add_link(store.last_link(short_uuid), aid)
         accounts.release(aid)
         accounts.unbind(short_uuid)
+
+
+async def off_node(short_uuid: str) -> None:
+    """Снять канал с ноды. Доска, документ и место на аккаунте остаются за ним — так канал и
+    ставится на паузу, а resume() его вернёт."""
     if STUB:
         return
     channel = _channel(short_uuid)
@@ -417,7 +464,7 @@ async def _make_telemost(acc: accounts.Account) -> tuple[str, str]:
     видят и они, куки протухли, и это записывается в пул. Иначе провижн брал бы этот же
     аккаунт снова и снова: каналу без доски больше некому это заметить."""
     url, why = await _make_doc("createTelemost", acc.cookies)
-    if not url and boards_health.telemost_signed_out(why) and (jar := watch._jar(acc.cookies)):
+    if not url and boards_health.telemost_signed_out(why) and (jar := accounts.jar(acc.cookies)):
         state = boards_health.account_state(*await asyncio.to_thread(boards_health.init_csrf, jar))
         if state == boards_health.SIGNED_OUT:
             accounts.set_boards_state(acc.id, state)
@@ -534,6 +581,7 @@ async def _account_for_channel(want) -> tuple[accounts.Account | None, str, str]
             break
         tried += 1
         board_url, error = await _make_doc("createBoard", acc.cookies)
+        cleanup.add([{"type": "boards", "url": board_url or boards_health.half_made(error)}], acc.id, cleanup.UNBORN)
         if board_url:
             accounts.set_boards_state(acc.id, boards_health.OK)
             watch.board_created(board_url, acc.id)
@@ -601,10 +649,11 @@ async def _plan_fresh(node: str, channel: str) -> int:
     return await _plan_port(node, channel)
 
 
-async def _pick_agent():
-    """Нода-агент (ofnode) для нового канала: наименее загруженная из отвечающих.
+async def _pick_agent(nid: int | None = None):
+    """Нода-агент (ofnode) для канала: наименее загруженная из отвечающих. nid — нода, с
+    которой канал не удалось снять: только она, иначе он работал бы сразу на двух.
     None — агентов не заведено, тогда старый путь по SSH (OPENFLUX_NODES)."""
-    agents = nodes.all()
+    agents = [n for n in nodes.all() if n.id == nid] or nodes.all()
     if not agents:
         return None
     load = nodes.load()
@@ -652,6 +701,44 @@ async def sync_cores(dry: bool = False) -> None:
                 print(f"[nodes] {n.name}: ядро {want[:12]} не залито: {error}", flush=True)
 
 
+async def _place(channel: str, nid: int | None = None) -> tuple[nodes.Node | None, str, str]:
+    """Нода под канал — отвечает и готова его принять → (нода-агент или None, если это старый
+    путь по SSH; хост для ссылки; как назвать её в журнале). nid — см. _pick_agent()."""
+    agent = await _pick_agent(nid)
+    if agent is not None:
+        return agent, agent.address, f"нода-агент {agent.name}"
+    if not DIRECT:
+        raise RuntimeError("direct выключен (OPENFLUX_DIRECT=off), а старый путь по SSH всегда открывает "
+                           "порт на ноде — добавь ноду-агент (POST /admin/nodes)")
+    if not NODES:
+        raise RuntimeError("нет ни одной ноды: добавь ноду-агент (POST /admin/nodes) или задай OPENFLUX_NODES")
+    node = NODES[0]  # старый путь: одна нода по SSH
+    # Скрипт + ядро, затем пробный plan — он же проверяет, что нода тянет режим (l3), и
+    # снимает дрейфовый канал.
+    await _upload_installer(node)
+    await _plan_fresh(node, channel)
+    return None, node.rsplit("@", 1)[-1].split(":")[0], f"нода {node} (SSH)"
+
+
+async def _start(short_uuid: str, agent: nodes.Node | None, host: str, key: str, transports: list, prios: dict,
+                 cookies: str) -> str:
+    """Поставить канал с готовыми носителями на ноду из _place() → его ссылка."""
+    channel = _channel(short_uuid)
+    if agent is not None:
+        # агент пишет тот же node.conf, что node-install.sh, и сам берёт порт
+        port = await nodeapi.apply(agent, {
+            "channel": channel, "key": key, "mode": NODE_MODE,
+            "transports": transports, "cookies": cookies, "priorities": prios,
+            "no_direct": not DIRECT,
+        })
+        nodes.bind(short_uuid, agent.id)
+    else:
+        port = await _plan_fresh(NODES[0], channel)
+        await _apply(NODES[0], channel, key, port, transports, cookies, prios)
+    # те же транспорты и приоритеты → ссылка совпадёт с node.conf
+    return await _make_link(channel, key, host, port, transports, prios, no_direct=not DIRECT)
+
+
 async def _provision_real(short_uuid: str) -> str:
     channel = _channel(short_uuid)
     key = secrets.token_hex(32)
@@ -662,26 +749,10 @@ async def _provision_real(short_uuid: str) -> str:
     if (wait := board_wait(short_uuid, want)):
         raise Deferred(wait)
 
-    # 1) Нода — ДО того, как создавать доску и док на аккаунте оператора (reconcile
-    #    повторяет заход каждые RECONCILE_INTERVAL, и каждый провал на ноде оставлял
-    #    бы на аккаунте осиротевшие доску + док). Нода-агент: выбрали ту, что
-    #    отвечает. Старый путь (SSH): скрипт + ядро, затем пробный plan — он же
-    #    проверяет, что нода тянет режим (l3), и снимает дрейфовый канал.
-    agent = await _pick_agent()
-    if agent is not None:
-        host = agent.address
-        where = f"нода-агент {agent.name}"
-    else:
-        if not DIRECT:
-            raise RuntimeError("direct выключен (OPENFLUX_DIRECT=off), а старый путь по SSH всегда открывает "
-                               "порт на ноде — добавь ноду-агент (POST /admin/nodes)")
-        if not NODES:
-            raise RuntimeError("нет ни одной ноды: добавь ноду-агент (POST /admin/nodes) или задай OPENFLUX_NODES")
-        node = NODES[0]  # старый путь: одна нода по SSH
-        host = node.rsplit("@", 1)[-1].split(":")[0]
-        where = f"нода {node} (SSH)"
-        await _upload_installer(node)
-        await _plan_fresh(node, channel)
+    # 1) Нода — ДО того, как создавать доску и док на аккаунте оператора: reconcile
+    #    повторяет заход каждые RECONCILE_INTERVAL, и каждый провал на ноде зря создавал
+    #    бы на аккаунте доску + док.
+    agent, host, where = await _place(channel)
 
     # 2) Носители канала — что выбрано в морде (want); direct добавят агент /
     #    node-install.sh и oflink сами. Доску, встречу и док создаём на самом ненагруженном
@@ -689,7 +760,8 @@ async def _provision_real(short_uuid: str) -> str:
     #    выбран носитель Яндекса); если Доски ему отказали, канал идёт на следующий,
     #    а отказ записывается в пул (_account_for_channel). Пул пуст → общие доска/док из env.
     #    Комнаты cups.online и Авито — анонимно, визардом ядра. Best-effort: что не
-    #    создалось — в канал не идёт.
+    #    создалось — в канал не идёт. Доску и док сразу записываем в уборку: не встанет
+    #    канал (или панель убьют на полпути) — они не останутся на аккаунте навсегда.
     transports: list = []
     why: dict = {}  # носитель → почему не создался: не выйдет ни одного — это и будет причиной
     cookies = ""
@@ -708,6 +780,7 @@ async def _provision_real(short_uuid: str) -> str:
             if "vyandex" in want:
                 volga_url, why["vyandex"] = await _make_doc("createVolgaDoc", acc.cookies)
                 volga_url = _volga_url(volga_url)
+                cleanup.add([{"type": "vyandex", "url": volga_url}], acc.id, cleanup.UNBORN)
                 if _doc_ok("vyandex", volga_url):
                     transports.append({"type": "vyandex", "url": volga_url})
                     # куки нужны только volga-экзиту (входит по URL дока); доска и встреча — гостем
@@ -745,19 +818,9 @@ async def _provision_real(short_uuid: str) -> str:
     print(f"[provision] {short_uuid}: канал {channel} = {mix}, режим {NODE_MODE}, приоритеты {order}, {where}", flush=True)
 
     try:
-        if agent is not None:
-            # агент пишет тот же node.conf, что node-install.sh, и сам берёт порт
-            port = await nodeapi.apply(agent, {
-                "channel": channel, "key": key, "mode": NODE_MODE,
-                "transports": transports, "cookies": cookies, "priorities": prios,
-                "no_direct": not DIRECT,
-            })
-            nodes.bind(short_uuid, agent.id)
-        else:
-            port = await _plan_fresh(node, channel)
-            await _apply(node, channel, key, port, transports, cookies, prios)
-        # те же транспорты и приоритеты → ссылка совпадёт с node.conf
-        return await _make_link(channel, key, host, port, transports, prios, no_direct=not DIRECT)
+        link = await _start(short_uuid, agent, host, key, transports, prios, cookies)
+        cleanup.keep(transports)
+        return link
     except Exception:
         # упали после резерва аккаунта — вернём ёмкость (reconcile повторит заход)
         if acc is not None:

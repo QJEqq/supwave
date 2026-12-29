@@ -1,10 +1,14 @@
 """Сверка: склад = eligible-юзеры (по целевому скваду). Декларативно.
 
 Бэкбон пер-юзера (вебхук — быстрый добор сверху, добавим позже). Заводит канал
-недостающим eligible-юзерам, снимает у тех, кто больше не eligible (сквад убрали,
-подписка истекла, юзера удалили). cups-провижн медленный (~150c), поэтому делаем
+недостающим eligible-юзерам. cups-провижн медленный (~150c), поэтому делаем
 это заранее в фоне, а не в момент запроса подписки. Канал, который завести не вышло,
 остаётся в списке морды с причиной (mark_down), и сверка пробует его снова.
+
+Канал того, кто больше не eligible (подписка истекла, сквад убрали, юзера отключили),
+ставится на паузу: из подписки и с ноды он уходит, а доска, документ и ссылка остаются за
+ним. Стал eligible снова — тот же канал возвращается, и телефон едет по прежней ссылке. Не
+вернулся за pause_keep («Настройки») — канал снимается насовсем, с доской и документом.
 
 RECONCILE_MODE:  off (по умолчанию, безопасно) | dryrun (только печать) | on
 """
@@ -14,23 +18,31 @@ import asyncio
 import os
 import time
 
+import nodeapi
 import nodes
 import provisioner
 import remnawave
 import settings
 import store
+import watch
 
 MODE = os.getenv("RECONCILE_MODE", "off")
 INTERVAL = int(os.getenv("RECONCILE_INTERVAL", "600"))  # секунд между проверками
 RETRY_MAX = 6 * 3600  # канал, чьи носители не создаются, пробуем всё реже, но не реже раза в это время, с
+GONE_KEEP = 86400  # канал юзера, которого в Remnawave больше нет, храним не дольше, с
+# Вернувшийся с паузы канал проверяем через столько, с: комнаты его носителей за это время
+# могли закрыться. Меньше получаса нельзя: столько нода ждёт сама, когда cups ей отказал.
+RESUME_CHECK = 2400
 
 # Одна сверка или перезаведение канала за раз: фоновый цикл, «Сверить сейчас» и
 # «Пересоздать» из веб-морды не должны заводить один и тот же канал параллельно.
 LOCK = asyncio.Lock()
 # Что было на последней сверке — для веб-морды. deferred — сколько каналов ждут аккаунт
 # под доску (все годные на паузе между досками): заведутся на сверке после паузы.
+# paused и resumed — сколько каналов встало на паузу и вернулось с неё.
 STATE: dict = {"running": False, "started": None, "finished": None, "error": None, "note": None,
-               "added": 0, "removed": 0, "failed": 0, "deferred": 0}
+               "added": 0, "removed": 0, "failed": 0, "deferred": 0, "paused": 0, "resumed": 0}
+_RESUMED: dict[str, float] = {}  # вернулись с паузы и ещё не проверены: {shortUuid: когда}
 
 
 def mark_down(su: str, error: Exception) -> None:
@@ -79,7 +91,7 @@ async def reconcile_once(force: bool = False) -> None:
         return
     async with LOCK:
         STATE.update(running=True, started=time.time(), error=None, note=None, added=0, removed=0, failed=0,
-                     deferred=0)
+                     deferred=0, paused=0, resumed=0)
         try:
             await _reconcile(force)
         except Exception as error:
@@ -89,6 +101,80 @@ async def reconcile_once(force: bool = False) -> None:
             STATE.update(running=False, finished=time.time())
 
 
+def delete_at(rec: dict) -> int | None:
+    """Когда канал на паузе снимется насовсем (unix-время); None — юзеру он снова положен и
+    ждёт только возврата. rec — из store.paused()."""
+    if not rec["why"]:
+        return None
+    end = rec["since"] + settings.knob("pause_keep")
+    return min(end, rec["why_since"] + GONE_KEEP) if rec["why"] == remnawave.GONE else end
+
+
+async def drop(su: str) -> None:
+    """Снять канал насовсем: с ноды, из списка, а доску и документ — с аккаунта (cleanup)."""
+    if su in store.keys() or su in store.paused() or nodes.bound(su) is not None:
+        await provisioner.deprovision(su)  # иначе снимать нечего — только строку из списка
+    store.delete(su)
+
+
+async def _pause(su: str, why: str, rec: dict | None) -> None:
+    """Юзеру канал не положен (why — почему, remnawave.WHY): на паузу; на ней и так (rec — из
+    store.paused()) — доснять с ноды, если она молчала, а простоял своё — снять насовсем."""
+    fresh = rec is None
+    if fresh:
+        store.pause(su, why)  # с этой строки в подписке его нет, даже если нода молчит
+    else:
+        store.set_paused(su, why, rec["error"])
+    rec = store.paused()[su]
+    if time.time() >= delete_at(rec):
+        await drop(su)
+        STATE["removed"] += 1
+        print(f"[reconcile] - {su}: {remnawave.WHY[why]}", flush=True)
+        return
+    if fresh:
+        STATE["paused"] += 1
+        print(f"[reconcile] пауза {su}: {remnawave.WHY[why]}", flush=True)
+    if fresh or rec["error"] or nodes.bound(su) is not None:
+        await provisioner.off_node(su)
+        store.set_paused(su, why, "")
+
+
+async def _resume(su: str, link: str) -> None:
+    """Юзеру канал снова положен: вернуть прежний, а если его не вернуть — убрать, чтобы
+    сверка завела новый."""
+    try:
+        store.put(su, await provisioner.resume(su, link))
+        _RESUMED[su] = time.time()
+        STATE["resumed"] += 1
+        print(f"[reconcile] с паузы {su}", flush=True)
+    except provisioner.Stale as stale:
+        print(f"[reconcile] {su}: прежний канал с паузы не вернуть ({stale}) — завожу заново", flush=True)
+        await drop(su)
+
+
+async def _check_resumed() -> None:
+    """Канал, у которого после паузы так и не поднялся ни один носитель, — снять, чтобы
+    сверка завела новый."""
+    for su, at in list(_RESUMED.items()):
+        if time.time() - at < RESUME_CHECK:
+            continue
+        node = nodes.get(nodes.bound(su) or 0)
+        up = None
+        if su in store.keys() and node is not None:
+            try:
+                live = {c["channel"]: c for c in await nodeapi.channels(node)}
+            except nodeapi.NodeError:
+                continue  # нода молчит — спросим на следующей сверке
+            up = watch.carriers_up(live.get(provisioner._channel(su)))
+            if up is False and provisioner.board_wait(su):
+                continue  # новой доски сейчас не будет — подождём паузу аккаунтов
+        if up is False:
+            print(f"[reconcile] {su}: после паузы не поднялся ни один носитель — завожу заново", flush=True)
+            await drop(su)
+            mark_down(su, RuntimeError("после паузы не поднялся ни один носитель"))
+        del _RESUMED[su]
+
+
 async def _reconcile(force: bool) -> None:
     # Сначала ядро на нодах (новые каналы заведутся уже на нём). Сбой тут — не повод
     # пропускать сверку юзеров.
@@ -96,24 +182,52 @@ async def _reconcile(force: bool) -> None:
         await provisioner.sync_cores(dry=MODE == "dryrun")
     except Exception as error:  # noqa: BLE001
         print(f"[nodes] сверка ядра: {error}", flush=True)
-    desired, seen = await remnawave.eligible_short_uuids()
-    provisioned, down = store.keys(), store.down()
+    desired, why, seen = await remnawave.access()
+    provisioned, down, paused = store.keys(), store.down(), store.paused()
 
     # Предохранитель: панель не вернула НИ ОДНОГО юзера, а склад не пуст — почти
     # всегда сбой API/токена/фильтра, не выпиливаем всё разом. Если юзеры есть, но
     # никто не положен (истёк последний, сквад сняли со всех) — снимаем как обычно:
     # раньше здесь проверялось «никто не положен», и канал последнего истёкшего
     # юзера не снимался никогда.
-    if not seen and (provisioned or down):
+    if not seen and (provisioned or down or paused):
         STATE["note"] = "панель не вернула ни одного юзера — пропущено"
         print("[reconcile] панель не вернула ни одного юзера, а склад не пуст — пропускаю (похоже на сбой)", flush=True)
         return
 
-    why_wait = ""
-    for su in desired - provisioned:
-        if MODE == "dryrun":
-            print(f"[reconcile] DRYRUN: завёл бы {su}", flush=True)
-            continue
+    if MODE == "dryrun":
+        for what, sus in (("поставил бы на паузу", provisioned - desired), ("вернул бы с паузы", paused.keys() & desired),
+                          ("завёл бы", desired - provisioned - paused.keys())):
+            for su in sus:
+                print(f"[reconcile] DRYRUN: {what} {su}", flush=True)
+        return
+
+    # Сначала те, кому канал не положен: новые заводятся минутами, а доступ должен пропасть сразу.
+    for su in (provisioned | down.keys() | paused.keys()) - desired:
+        no = why.get(su, remnawave.GONE)
+        try:
+            if su in down:
+                await drop(su)  # канала и так нет — уходит строка из списка
+            else:
+                await _pause(su, no, paused.get(su))
+        except Exception as error:  # noqa: BLE001 — один юзер не должен ронять круг
+            STATE["failed"] += 1
+            store.set_paused(su, no, str(error) or type(error).__name__)
+            print(f"[reconcile] ошибка снятия {su}: {error}", flush=True)
+    for su in paused.keys() & desired:
+        try:
+            await _resume(su, paused[su]["link"])
+        except Exception as error:  # noqa: BLE001
+            STATE["failed"] += 1
+            store.set_paused(su, "", str(error) or type(error).__name__)
+            print(f"[reconcile] {su} не вернулся с паузы: {error}", flush=True)
+    try:
+        await _check_resumed()
+    except Exception as error:  # noqa: BLE001
+        print(f"[reconcile] проверка вернувшихся с паузы: {error}", flush=True)
+
+    why_wait, down = "", store.down()
+    for su in desired - store.keys() - store.paused().keys():
         if not _due(su, down.get(su), force):
             continue
         try:
@@ -132,20 +246,6 @@ async def _reconcile(force: bool) -> None:
     if STATE["deferred"]:
         print(f"[reconcile] каналов ждут доску: {STATE['deferred']} — {why_wait}; заведутся на сверке "
               "после паузы", flush=True)
-
-    for su in (provisioned | down.keys()) - desired:
-        if MODE == "dryrun":
-            print(f"[reconcile] DRYRUN: снял бы {su}", flush=True)
-            continue
-        try:
-            if su in provisioned or nodes.bound(su) is not None:  # иначе снимать нечего — только строку из списка
-                await provisioner.deprovision(su)
-            store.delete(su)
-            STATE["removed"] += 1
-            print(f"[reconcile] - {su}", flush=True)
-        except Exception as error:  # noqa: BLE001
-            STATE["failed"] += 1
-            print(f"[reconcile] ошибка снятия {su}: {error}", flush=True)
 
 
 async def loop() -> None:

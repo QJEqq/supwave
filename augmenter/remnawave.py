@@ -34,16 +34,21 @@ def _headers() -> dict:
     return {"Authorization": f"Bearer {API_TOKEN}"}
 
 
-def _active(user: dict) -> bool:
-    if user.get("status") != "ACTIVE":
-        return False
+# Почему канал юзеру не положен (why_not). GONE — юзера нет в списке Remnawave вовсе, это
+# видит сверка: удалили его или панель отдала список не целиком.
+EXPIRED, LIMITED, DISABLED, SQUAD, GONE = "expired", "limited", "disabled", "squad", "gone"
+WHY = {EXPIRED: "подписка кончилась", LIMITED: "кончился трафик", DISABLED: "юзер отключён",
+       SQUAD: "ни один его сквад не выбран в «Настройках»", GONE: "юзера нет в Remnawave"}
+
+
+def _expired(user: dict) -> bool:
     raw = user.get("expireAt")
     if not raw:
-        return True
+        return False
     end = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
     if end.tzinfo is None:
         end = end.replace(tzinfo=timezone.utc)
-    return end > datetime.now(timezone.utc)
+    return end <= datetime.now(timezone.utc)
 
 
 def _in_target(user: dict) -> bool:
@@ -56,8 +61,15 @@ def _in_target(user: dict) -> bool:
     return bool(want & have)  # хотя бы в одном из выбранных (пустой выбор — никому)
 
 
-def eligible(user: dict) -> bool:
-    return _active(user) and _in_target(user)
+def why_not(user: dict) -> str:
+    """"" — канал юзеру положен; иначе почему нет: подписка кончилась (EXPIRED), кончился
+    трафик (LIMITED), юзер отключён (DISABLED), ни один из его сквадов не выбран (SQUAD)."""
+    status = user.get("status")
+    if status != "ACTIVE":
+        return {"EXPIRED": EXPIRED, "LIMITED": LIMITED}.get(status, DISABLED)
+    if _expired(user):
+        return EXPIRED
+    return "" if _in_target(user) else SQUAD
 
 
 async def _all_users() -> list[dict]:
@@ -98,12 +110,13 @@ async def usernames() -> dict[str, str]:
     return _names
 
 
-async def eligible_short_uuids() -> tuple[set[str], int]:
-    """shortUuid всех юзеров, которым положен обход (бэкбон reconcile), и сколько
-    юзеров панель вернула всего — reconcile отличает «никто не положен» (все
-    истекли — снимать) от «панель не вернула никого» (сбой — не трогать)."""
+async def access() -> tuple[set[str], dict[str, str], int]:
+    """Кому положен обход (shortUuid, бэкбон reconcile), почему он не положен остальным
+    ({shortUuid: why_not}) и сколько юзеров панель вернула всего — reconcile отличает «никто
+    не положен» (все истекли — снимать) от «панель не вернула никого» (сбой — не трогать)."""
     users = await _all_users()
-    return {u["shortUuid"] for u in users if u.get("shortUuid") and eligible(u)}, len(users)
+    why = {u["shortUuid"]: why_not(u) for u in users if u.get("shortUuid")}
+    return {su for su, no in why.items() if not no}, {su: no for su, no in why.items() if no}, len(users)
 
 
 async def squads() -> list[dict]:

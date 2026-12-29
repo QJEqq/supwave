@@ -33,6 +33,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 import accounts
 import admin_ui
 import boards_health as bh
+import cleanup
 import journal
 import nodeapi
 import nodes
@@ -78,6 +79,7 @@ async def lifespan(app: FastAPI):
     tasks = [
         asyncio.create_task(reconcile.loop()),  # сверка в фоне (no-op при RECONCILE_MODE=off)
         asyncio.create_task(watch.loop()),  # слежение за Досками (спит, пока интервал 0)
+        asyncio.create_task(cleanup.loop()),  # удаление ненужных досок и документов с аккаунтов
     ]
     yield
     for task in tasks:
@@ -331,6 +333,8 @@ async def admin_summary(request: Request):
         "watch": watch.summary(),
         "nodes": len(nodes.all()), "channels": len(store.keys()),
         "channels_down": dict(Counter(rec["kind"] for rec in store.down().values())),
+        "channels_paused": len(store.paused()),
+        "cleanup": cleanup.stats(),
         "core": (await asyncio.to_thread(provisioner.core_sha))[:12],
     }
 
@@ -338,7 +342,8 @@ async def admin_summary(request: Request):
 @app.get(ADMIN_PREFIX + "/channels")
 async def admin_channels(request: Request):
     """Каналы юзеров: где живут (нода, аккаунт пула) и что с ядром канала на ноде. Канал,
-    которого сейчас нет (не завёлся или выключены все носители), тоже здесь — с причиной (down)."""
+    которого сейчас нет (не завёлся или выключены все носители), тоже здесь — с причиной
+    (down); на паузе, пока юзеру он не положен, — тоже (paused)."""
     if not _admin_ok(request):
         return Response(status_code=404)
     node_by_id = {n.id: n for n in nodes.all()}
@@ -353,13 +358,14 @@ async def admin_channels(request: Request):
     live = dict(await asyncio.gather(*(on_node(n) for n in node_by_id.values())))
     names = await remnawave.usernames()  # для поиска по имени юзера
     own = settings.channel_overrides()
-    watched, down = watch.boards(), store.down()
+    watched, down, paused = watch.boards(), store.down(), store.paused()
     rows = []
-    for su in sorted(store.keys() | down.keys() | _REPROVISIONING):
+    for su in sorted(store.keys() | down.keys() | paused.keys() | _REPROVISIONING):
         busy = su in _REPROVISIONING
         gone = None if busy else down.get(su)  # пока пересоздаётся, ещё не ясно, вышло ли
+        rest = paused.get(su)
         ch = provisioner._channel(su)
-        link = store.get(su)
+        link = rest["link"] if rest else store.get(su)
         nid, aid = nodes.bound(su), accounts.bound_acc(su)
         node, acc = node_by_id.get(nid), acc_by_id.get(aid)
         st, state = None, None
@@ -375,11 +381,17 @@ async def admin_channels(request: Request):
             "account_id": aid, "account": (acc.label or f"#{acc.id}") if acc else None,
             "state": state, "restarts": (st or {}).get("restarts", 0), "last_exit": (st or {}).get("last_exit"),
             "busy": busy,
-            "status": _DOWN_STATUS[gone["kind"]] if gone else _channel_status(state, busy, (st or {}).get("stats")),
+            "status": "paused" if rest else _DOWN_STATUS[gone["kind"]] if gone
+                      else _channel_status(state, busy, (st or {}).get("stats")),
             # канала сейчас нет: kind (reconcile.mark_down), why — почему, since — с какого времени,
             # at — последняя попытка, tries — сколько их, retry — когда сверка попробует сама
             "down": {**{k: gone[k] for k in ("kind", "why", "since", "at", "tries")},
                      "retry": reconcile.next_try(su, gone)} if gone else None,
+            # канал на паузе: why — почему не положен ("" — снова положен, но ещё не вернулся),
+            # since — с какого времени, error — что не вышло (снять с ноды или вернуть), delete_at —
+            # когда снимется насовсем
+            "paused": {"why": remnawave.WHY.get(rest["why"], ""), "since": rest["since"], "error": rest["error"],
+                       "delete_at": reconcile.delete_at(rest)} if rest else None,
             # агент ≥ 0.3.0: снимок ядра канала (носители, трафик, клиент), вход
             # оператора на документах, CPU/память ядра, когда оно запущено
             "stats": (st or {}).get("stats"), "signin": (st or {}).get("signin") or [],
@@ -426,18 +438,26 @@ def _check_board_wait(short_uuid: str, want: list | None = None) -> None:
         raise HTTPException(status_code=409, detail=provisioner.pause_text(wait) + " — пересоздай канал после паузы")
 
 
-def _listed(su: str) -> bool:
-    """Канал есть в списке морды: заведён или не завёлся и ждёт (store.down)."""
-    return su in store.keys() or su in store.down()
+def _check_listed(su: str) -> None:
+    """Канал есть в списке морды и его можно пересоздать: заведён или не завёлся и ждёт
+    (store.down). Нет — 404; на паузе — 409: юзеру он сейчас не положен."""
+    if store.is_paused(su):
+        raise HTTPException(status_code=409, detail="канал на паузе: он вернётся сам, когда снова будет положен юзеру")
+    if su not in store.keys() and su not in store.down():
+        raise HTTPException(status_code=404, detail="нет такого канала")
 
 
 async def _reprovision(su: str) -> bool:
     """Снять канал и завести заново (под замком сверки). Не завёлся — остаётся в списке с
     причиной (reconcile.mark_down), дальше его пробует сверка. Все носители выключены — только
     снять. → False — заводить рано: каналу нужна доска, а все годные аккаунты на паузе между
-    досками (паузу заняла сверка, пока ждали замка); работающий канал при этом не тронут."""
+    досками (паузу заняла сверка, пока ждали замка) — или уже незачем: канал встал на паузу.
+    Работающий канал при этом не тронут."""
     try:
         async with reconcile.LOCK:
+            if store.is_paused(su):  # пока ждали очереди, юзеру стало не положено
+                print(f"[admin] {su}: не пересоздаю — канал встал на паузу", flush=True)
+                return False
             alive = su in store.keys()
             # пока ждали очереди, паузу могла занять сверка — тогда старый канал не снимаем
             if (wait := provisioner.board_wait(su)):
@@ -563,14 +583,32 @@ async def admin_channel_reprovision(short_uuid: str, request: Request):
     пробовать дальше будет сверка."""
     if not _admin_ok(request):
         return Response(status_code=404)
-    if not _listed(short_uuid):
-        raise HTTPException(status_code=404, detail="нет такого канала")
+    _check_listed(short_uuid)
     if short_uuid not in _REPROVISIONING:
         if short_uuid in store.keys():
             _check_board_wait(short_uuid)
         _REPROVISIONING.add(short_uuid)
         _spawn(_reprovision(short_uuid), f"{short_uuid}: не пересоздался")
     return {"ok": True, "busy": reconcile.LOCK.locked()}
+
+
+@app.delete(ADMIN_PREFIX + "/channels/{short_uuid}")
+async def admin_channel_delete(short_uuid: str, request: Request):
+    """Снять канал на паузе насовсем, не дожидаясь срока: вместе с доской и документом.
+    Работающий так не снять — сверка завела бы его снова."""
+    if not _admin_ok(request):
+        return Response(status_code=404)
+    if reconcile.LOCK.locked():
+        raise HTTPException(status_code=409, detail="идёт сверка — повтори, когда закончится")
+    async with reconcile.LOCK:
+        if not store.is_paused(short_uuid):
+            raise HTTPException(status_code=409, detail="канал не на паузе")
+        try:
+            await reconcile.drop(short_uuid)
+        except Exception as error:  # noqa: BLE001 — нода молчит: канал остаётся на паузе, как был
+            raise HTTPException(status_code=502, detail=str(error) or type(error).__name__)
+    print(f"[admin] - {short_uuid}: канал на паузе снят насовсем", flush=True)
+    return {"ok": True}
 
 
 def _carriers_body(body, empty_ok: bool = False) -> list[str]:
@@ -596,8 +634,7 @@ async def admin_channel_carriers(short_uuid: str, request: Request):
     ноды и останется в списке без носителей."""
     if not _admin_ok(request):
         return Response(status_code=404)
-    if not _listed(short_uuid):
-        raise HTTPException(status_code=404, detail="нет такого канала")
+    _check_listed(short_uuid)
     try:
         body = await request.json()
     except ValueError:
@@ -655,10 +692,15 @@ async def admin_settings(request: Request):
 
 
 _PRINTABLE = re.compile(r"[^\x00-\x1f\x7f]+")
-# Ручки Досок, секунды: 0 — выключено, иначе от и до; подпись — для журнала.
+# Ручки, секунды: 0 — выключено, иначе от и до; подпись — для журнала.
 _KNOB_RANGE = {"board_gap": (60, 86400, "пауза между досками"),
                "watch_interval": (60, 86400, "проверка досок"),
-               "watch_account_interval": (300, 86400, "проверка аккаунтов")}
+               "watch_account_interval": (300, 86400, "проверка аккаунтов"),
+               "pause_keep": (86400, 365 * 86400, "хранить канал на паузе")}
+
+
+def _span(sec: int) -> str:
+    return "выкл." if not sec else f"{sec // 86400} дн" if sec % 86400 == 0 else f"{sec // 60} мин"
 
 
 def _text(v, what: str, lo: int, hi: int) -> str:
@@ -672,7 +714,7 @@ def _text(v, what: str, lo: int, hi: int) -> str:
 async def admin_settings_put(request: Request):
     """Сохранить, что пришло: squads {mode: all|squads, squads: [uuid], names: [имя]},
     link_name (шаблон, {node} — имя ноды), ua_markers [метка], knobs {board_gap|watch_interval|
-    watch_account_interval: с} (ручки Досок), carriers [носитель] (носители новых каналов;
+    watch_account_interval|pause_keep: с}, carriers [носитель] (носители новых каналов;
     заведённые каналы не трогаются)."""
     if not _admin_ok(request):
         return Response(status_code=404)
@@ -711,8 +753,7 @@ async def admin_settings_put(request: Request):
                 raise HTTPException(status_code=400, detail=f"{name}: 0 или от {lo} до {hi} с")
         for name, v in raw.items():
             settings.set_knob(name, v)
-        done.append("ручки досок: " + ", ".join(f"{_KNOB_RANGE[n][2]} — " + (f"{v // 60} мин" if v else "выкл.")
-                                                for n, v in raw.items()))
+        done.append(", ".join(f"{_KNOB_RANGE[n][2]} — {_span(v)}" for n, v in raw.items()))
     if "carriers" in body:
         carriers = _carriers_body(body)
         settings.set_carriers(carriers)
@@ -813,7 +854,8 @@ async def serve(path: str, request: Request):
 
     body = up.content
     if request.method == "GET" and is_sub and is_pod and up.status_code == 200:
-        link = store.get(short_uuid) or FALLBACK  # пер-юзер из склада, иначе общий (MVP)
+        # пер-юзер из склада, иначе общий (MVP) — но не тому, чей канал на паузе
+        link = store.get(short_uuid) or ("" if store.is_paused(short_uuid) else FALLBACK)
         link = _named(link, short_uuid) if link else link
         if link:
             body = _inject(body, link)

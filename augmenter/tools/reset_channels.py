@@ -6,13 +6,15 @@
     docker exec -i augmenter python - --yes < /root/reset_channels.py    # снести
     docker restart augmenter                                              # завести заново
 
-Доски и volga-доки на аккаунте оператора НЕ удаляет (их чистить руками).
+Доски и документы снятых каналов удалит с аккаунтов сам аугментер (cleanup.py), по одному в
+минуту с аккаунта.
 """
 import asyncio
 import json
 import sys
 
 import accounts
+import cleanup
 import nodeapi
 import nodes
 import provisioner as p
@@ -64,8 +66,11 @@ async def main() -> None:
     if not src:
         sys.exit("нет ни одной ноды (ни агентов, ни OPENFLUX_NODES)")
     users = sorted(store.keys())
-    mine = {p._channel(su) for su in users}
+    paused = store.paused()
+    mine = {p._channel(su) for su in [*users, *paused]}
     print(f"склад: {len(users)} юзер(ов): " + (", ".join(f"{su} → {p._channel(su)}" for su in users) or "—"))
+    if paused:
+        print(f"на паузе: {len(paused)}: " + ", ".join(sorted(paused)))
     down = store.down()
     if down:
         print(f"не завелись: {len(down)}: " + ", ".join(f"{su} ({rec['why'][:80]})" for su, rec in down.items()))
@@ -77,12 +82,15 @@ async def main() -> None:
         print("\nэто проба, ничего не тронуто. Снести всё — тот же запуск с --yes")
         return
 
-    for su in users:
+    for su in [*users, *sorted(paused)]:
+        link, acc = store.last_link(su), accounts.bound_acc(su)
         try:
             await p.deprovision(su)  # с той ноды, где канал живёт + ёмкость аккаунту
             print(f"  - {su}: канал {p._channel(su)} снят")
-        except Exception as error:  # канала уже нет — не беда
+        except Exception as error:  # нода молчит — доска и документ каналу всё равно больше не нужны
             print(f"  ! {su}: {error}")
+            if acc is not None:
+                cleanup.add_link(link, acc)
         store.delete(su)
     for su in down:  # прошлые неудачи забываем: после рестарта пробуем всех сразу
         store.delete(su)

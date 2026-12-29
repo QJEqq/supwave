@@ -30,6 +30,7 @@ import http.cookiejar
 import json
 import random
 import re
+import time
 import urllib.error
 import urllib.request
 from datetime import date
@@ -127,6 +128,23 @@ def _code(data: dict):
     return err.get("code") if isinstance(err, dict) else None
 
 
+def answer(status: int, data: dict) -> str:
+    """Ответ Досок одной строкой — в журнал: «HTTP 403: {…}» или почему он не дошёл."""
+    if status == 0:
+        return str(data.get("_error") or "запрос не дошёл")
+    return f"HTTP {status}: " + json.dumps({k: v for k, v in data.items() if k != "csrf"}, ensure_ascii=False)[:160]
+
+
+def signed_in(jar: dict):
+    """urllib-opener с куками аккаунта {имя: значение} на весь .yandex.ru; что Яндекс поставит
+    в ответах, остаётся в нём до конца разговора — как в браузере."""
+    cookies = http.cookiejar.CookieJar()
+    for name, value in jar.items():
+        cookies.set_cookie(http.cookiejar.Cookie(0, name, str(value), None, False, ".yandex.ru", True, True, "/", True,
+                                                 False, None, True, None, None, {}))
+    return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+
+
 # ── аккаунт ──────────────────────────────────────────────────────────────────
 def init_csrf(jar: dict | None = None, timeout: float = 20) -> tuple[int, dict]:
     """POST init-csrf — первый шаг создания доски. jar — куки {имя: значение}, None —
@@ -180,6 +198,13 @@ def verdict_from_wizard(error: str) -> str | None:
         if c:
             state = account_state(200, {"error": {"code": int(c.group(1))}})
     return state if state in (REFUSED, SIGNED_OUT) else None
+
+
+def half_made(error: str) -> str:
+    """URL доски, которую ядро создало, но в канал не отдало («доска <hash> создана, но гостей
+    не пускает: …»); "" — такой нет. Каналу она не годится, но на аккаунте осталась."""
+    m = re.search(r"доска ([0-9a-f]{32}) создана", error or "")
+    return f"{BASE}/whiteboard/?hash={m.group(1)}" if m else ""
 
 
 def telemost_signed_out(error: str) -> bool:
@@ -262,3 +287,35 @@ def board_state(status: int, data: dict, got_token: bool) -> str | None:
     if status == 200 and data.get("redirect"):
         return CLOSED
     return None
+
+
+REMOVED_WAIT = 3.0  # сколько ждать между проверками, что доска и правда закрылась, с
+
+
+def remove_board(jar: dict, hash_: str) -> bool:
+    """Удалить доску с аккаунта, на котором она создана (jar — его куки {имя: значение}), — так
+    же, как кнопка в кабинете (lib.cabinet.js, requestRemoveWhiteboard): init-csrf →
+    remove-whiteboard {hash}. → True — удалена, False — её и не было. Не вышло — RuntimeError,
+    в тексте почему.
+
+    Удалена — когда это видит гость (код 250), одному ответу «ок» не верим. С гостя и
+    начинаем: доски забаненного аккаунта Яндекс уже удалил сам, трогать его незачем."""
+    if board_state(*guest_check(hash_)) == DELETED:
+        return False
+    owner, cabinet = signed_in(jar), BASE + "/cabinet/"
+    status, data = _api("init-csrf", {}, referer=cabinet, opener=owner)
+    state = account_state(status, data)
+    if state != OK:
+        raise RuntimeError(REASON.get(state) or "вход в Доски: " + answer(status, data))
+    status, data = _api("remove-whiteboard", {"hash": hash_, "csrf": data["csrf"]}, referer=cabinet, opener=owner)
+    if status != 200 or data.get("error"):
+        raise RuntimeError("Доски не удалили: " + answer(status, data))
+    seen = None
+    for _ in range(3):
+        time.sleep(REMOVED_WAIT)
+        seen = board_state(*guest_check(hash_))
+        if seen == DELETED:
+            return True
+    if seen is not None:
+        raise RuntimeError("Доски ответили «удалено», но доска ещё " + LABEL[seen])
+    return True  # гостю не ответили (капча, сеть) — верим ответу владельцу

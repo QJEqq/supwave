@@ -53,12 +53,14 @@ def _env_sec(name: str, default: int) -> int:
         return default
 
 
-# Ручки Досок, секунды: пауза между досками на одном аккаунте (accounts.py) и как часто
-# слежение (watch.py) проверяет доски каналов и аккаунты пула (0 — само не проверяет).
+# Ручки, секунды: пауза между досками на одном аккаунте (accounts.py), как часто слежение
+# (watch.py) проверяет доски каналов и аккаунты пула (0 — само не проверяет) и сколько
+# хранить канал на паузе (reconcile.py; 0 — не хранить, в .env — в днях).
 KNOBS = {"board_gap": ("POOL_BOARD_GAP", 1800),
          "watch_interval": ("WATCH_INTERVAL", 600),
          "watch_account_interval": ("WATCH_ACCOUNT_INTERVAL", 3600)}
 ENV_KNOBS = {name: _env_sec(env, default) for name, (env, default) in KNOBS.items()}
+ENV_KNOBS["pause_keep"] = _env_sec("PAUSE_KEEP_DAYS", 30) * 86400
 
 
 def _get(key: str):
@@ -120,7 +122,7 @@ def _knob_ok(v) -> bool:
 
 
 def knob(name: str) -> int:
-    """Ручка Досок (секунды, см. KNOBS): из морды, иначе из .env."""
+    """Ручка (секунды, см. KNOBS): из морды, иначе из .env."""
     v = _get(name)
     return v if _knob_ok(v) else ENV_KNOBS[name]
 
@@ -128,14 +130,14 @@ def knob(name: str) -> int:
 def knobs() -> dict:
     """Все ручки: {имя: {"value": с, "env": с из .env, "from": panel | env}}."""
     out = {}
-    for name in KNOBS:
+    for name in ENV_KNOBS:
         v = _get(name)
         out[name] = {"value": knob(name), "env": ENV_KNOBS[name], "from": "panel" if _knob_ok(v) else "env"}
     return out
 
 
 def set_knob(name: str, sec: int) -> None:
-    if name not in KNOBS:
+    if name not in ENV_KNOBS:
         raise KeyError(name)
     _put(name, int(sec))
 

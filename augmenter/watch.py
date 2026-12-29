@@ -30,7 +30,6 @@ WATCH_ACCOUNT_INTERVAL из .env), меняются без перезапуск�
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import os
 import sqlite3
@@ -152,6 +151,15 @@ def node_board(status: dict | None, now: float | None = None) -> str:
     return UNKNOWN if not up else UP if any(up) else DOWN
 
 
+def carriers_up(status: dict | None) -> bool | None:
+    """Поднят ли у канала на ноде хоть один носитель; None — судить не по чему (ядро не
+    запущено, статистики ещё нет или агент старый). status — запись из nodeapi.channels()."""
+    stats = (status or {}).get("stats") or {}
+    if (status or {}).get("state") != "running" or abs(time.time() - (stats.get("at") or 0)) > STATS_FRESH:
+        return None
+    return any(c.get("up") for c in stats.get("carriers") or [])
+
+
 async def _ask_nodes(users: dict[str, list[str]]) -> dict[str, str]:
     """hash доски → что про неё знают ноды её каналов (UP / DOWN / UNKNOWN / SILENT)."""
     from provisioner import _channel  # не вверху: провиженер сам импортирует слежение
@@ -224,8 +232,8 @@ def _set_board(h: str, state: str, acc_id: int | None) -> dict | None:
 
 
 def _prune(keep: set[str]) -> None:
-    """Забыть доски, которых нет ни в одной ссылке (канал снят или пересоздан). Созданные
-    меньше часа назад не трогаем: канал мог ещё не записаться в склад."""
+    """Забыть доски, которых нет ни в одной ссылке, живой или на паузе (канал снят или
+    пересоздан). Созданные меньше часа назад не трогаем: канал мог ещё не записаться в склад."""
     cutoff = int(time.time()) - 3600
     with _lock:
         rows = _conn.execute("SELECT hash, created FROM board_watch").fetchall()
@@ -233,20 +241,6 @@ def _prune(keep: set[str]) -> None:
         if gone:
             _conn.executemany("DELETE FROM board_watch WHERE hash=?", gone)
             _conn.commit()
-
-
-def _jar(cookies_b64: str) -> dict | None:
-    """Куки аккаунта {имя: значение} из base64 cookie-store ядра; None — не читаются."""
-    try:
-        raw = json.loads(base64.b64decode(cookies_b64))
-    except ValueError:
-        return None
-    jar: dict = {}
-    if isinstance(raw, dict):
-        for d in raw.values():
-            if isinstance(d, dict):
-                jar.update(d)
-    return jar or None
 
 
 def _age(sec: float) -> str:
@@ -258,12 +252,6 @@ def _age(sec: float) -> str:
     if sec < 2 * 86400:
         return f"{sec // 3600} ч {sec % 3600 // 60} мин"
     return f"{sec // 86400} сут {sec % 86400 // 3600} ч"
-
-
-def _why(status: int, data: dict) -> str:
-    if status == 0:
-        return str(data.get("_error") or "не дошло")
-    return f"HTTP {status}: " + json.dumps(data, ensure_ascii=False)[:120]
 
 
 def _board_line(h: str, sus: list[str], prev: dict | None, state: str, acc_id: int | None) -> str:
@@ -331,7 +319,8 @@ async def _boards(out: dict, misses: list[str]) -> tuple[set[int], set[int]]:
     самих Досок — и записать ответы. out["asked"] — сколько раз пришлось идти к Яндексу.
     → (аккаунты, чьи доски удалены в этом проходе; аккаунты, на которых доска жива)."""
     users = _users()
-    _prune(set(users))
+    # доски каналов на паузе не проверяем (на них никто не сидит), но и не забываем
+    _prune(set(users).union(*(link_boards(rec["link"]) for rec in store.paused().values())))
     known = boards()
     said = await _ask_nodes(users) if users else {}
     owners: set[int] = set()
@@ -352,7 +341,7 @@ async def _boards(out: dict, misses: list[str]) -> tuple[set[int], set[int]]:
             await asyncio.sleep(GAP)
             state = bh.board_state(status, data, got)
             if state is None:
-                misses.append(f"доска {h[:8]}…: {_why(status, data)}")
+                misses.append(f"доска {h[:8]}…: {bh.answer(status, data)}")
                 continue
         acc_id = (before or {}).get("acc_id") or accounts.bound_acc(sus[0])
         prev = _set_board(h, state, acc_id)
@@ -380,7 +369,7 @@ async def _accounts(accs: list, out: dict, misses: list[str]) -> None:
         return address[0] is False
 
     for acc in accs:
-        jar = _jar(acc.cookies)
+        jar = accounts.jar(acc.cookies)
         if jar is None:
             misses.append(f"аккаунт #{acc.id}: куки в базе не читаются")
             continue
@@ -389,7 +378,7 @@ async def _accounts(accs: list, out: dict, misses: list[str]) -> None:
         if state == bh.REFUSED and await address_refused():
             misses.append(f"аккаунт #{acc.id}: 403 и без входа — отказ адресу панели")
         elif state is None:
-            misses.append(f"аккаунт #{acc.id}: {_why(status, data)}")
+            misses.append(f"аккаунт #{acc.id}: {bh.answer(status, data)}")
         else:
             prev = accounts.set_boards_state(acc.id, state)
             # смену пишем всегда, первое знакомство — только если с аккаунтом беда

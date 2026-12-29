@@ -26,6 +26,8 @@ cookies — base64 cookie-store JSON ядра ({docURL:{name:value}}), ровн�
 """
 from __future__ import annotations
 
+import base64
+import json
 import os
 import sqlite3
 import threading
@@ -81,6 +83,33 @@ for _col, _ddl in (("boards_state", "TEXT NOT NULL DEFAULT ''"),
                    ("boards_last", "INTEGER NOT NULL DEFAULT 0")):
     if _col not in _have:
         _conn.execute(f"ALTER TABLE accounts ADD COLUMN {_col} {_ddl}")
+# Чей это был вход. Куки обновляют так: аккаунт убрать из пула и залить заново — номер у него
+# уже другой, а доски и документы каналов на нём те же. По логину их хозяин и находится.
+_conn.execute("CREATE TABLE IF NOT EXISTS account_logins (acc_id INTEGER PRIMARY KEY, login TEXT NOT NULL)")
+_conn.commit()
+
+
+def jar(cookies_b64: str) -> dict | None:
+    """Куки аккаунта {имя: значение} из base64 cookie-store ядра; None — не читаются."""
+    try:
+        raw = json.loads(base64.b64decode(cookies_b64))
+    except ValueError:
+        return None
+    out: dict = {}
+    if isinstance(raw, dict):
+        for d in raw.values():
+            if isinstance(d, dict):
+                out.update(d)
+    return out or None
+
+
+def _remember_login(acc_id: int, cookies_b64: str) -> None:
+    if (login := (jar(cookies_b64) or {}).get("yandex_login")):
+        _conn.execute("INSERT OR IGNORE INTO account_logins(acc_id, login) VALUES(?,?)", (acc_id, str(login)))
+
+
+for _id, _cookies in _conn.execute("SELECT id, cookies FROM accounts").fetchall():
+    _remember_login(_id, _cookies)  # аккаунты, залитые до появления таблицы
 _conn.commit()
 
 # Под доску не годится аккаунт, которому Доски отказывают или в котором не видят вход;
@@ -124,6 +153,7 @@ def add(cookies: str, label: str = "") -> int:
         cur = _conn.execute(
             "INSERT INTO accounts(label, cookies) VALUES(?,?)", (label, cookies)
         )
+        _remember_login(int(cur.lastrowid), cookies)
         _conn.commit()
         return int(cur.lastrowid)
 
@@ -237,6 +267,20 @@ def get(acc_id: int) -> Account | None:
         row = _conn.execute(
             f"SELECT {_COLS} FROM accounts WHERE id=?", (acc_id,)
         ).fetchone()
+    return _row(row) if row else None
+
+
+def current(acc_id: int | None) -> Account | None:
+    """Аккаунт с этим номером, а если его убрали и залили заново — он же под новым номером."""
+    if acc_id is None:
+        return None
+    if (acc := get(acc_id)) is not None:
+        return acc
+    with _lock:
+        row = _conn.execute(
+            f"SELECT {_COLS} FROM accounts WHERE id = (SELECT MAX(a.id) FROM accounts a "
+            "JOIN account_logins now ON now.acc_id = a.id JOIN account_logins was ON was.login = now.login "
+            "WHERE was.acc_id = ?)", (acc_id,)).fetchone()
     return _row(row) if row else None
 
 
