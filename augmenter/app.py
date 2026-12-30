@@ -254,15 +254,18 @@ async def admin_node_compose(node_id: int, request: Request):
 
 @app.delete(ADMIN_PREFIX + "/nodes/{node_id}")
 async def admin_node_delete(node_id: int, request: Request):
-    """Убрать ноду из аугментера (каналы на ней сначала снять: reset_channels)."""
+    """Убрать ноду из панели, даже если она молчит. Её каналы переедут на другие ноды — в фоне,
+    с прежними доской, документом и ключом."""
     if not _admin_ok(request):
         return Response(status_code=404)
-    busy = nodes.load().get(node_id, 0)
-    if busy:
-        raise HTTPException(status_code=409, detail=f"на ноде {busy} канал(ов) — сначала сними их")
+    node = nodes.get(node_id)
+    if node is None:
+        raise HTTPException(status_code=404, detail="нет такой ноды")
+    left = sum(nid == node_id for su, nid in nodes.bindings().items() if su in store.keys())
     nodes.remove(node_id)
-    print(f"[admin] - нода #{node_id} убрана из аугментера", flush=True)
-    return {"ok": True, "id": node_id}
+    print(f"[admin] - нода {node.name} убрана из панели" + (f", переношу её каналы: {left}" if left else ""), flush=True)
+    _spawn(reconcile.rehome(), "перенос каналов с убранной ноды")
+    return {"ok": True, "id": node_id, "channels": left}
 
 
 # ── админ: сводка, каналы, сверка, журнал (для веб-морды) ────────────────────
@@ -303,7 +306,7 @@ def _channel_status(state, busy: bool, stats) -> str:
     offline — канала нет на ноде, он остановлен или нода не отвечает."""
     if busy:
         return "processing"
-    if state == "restarting":
+    if state in ("restarting", "moving"):
         return "processing"
     if state != "running":
         return "offline"
@@ -378,6 +381,8 @@ async def admin_channels(request: Request):
             else:
                 st = live[nid].get(ch)
                 state = st["state"] if st else "missing"
+        elif nid is not None:
+            state = "moving"  # его ноду убрали из панели, а на другую он ещё не встал
         rows.append({
             "short_uuid": su, "user": names.get(su) or None, "channel": ch,
             "node_id": nid, "node": node.name if node else None,
@@ -441,6 +446,14 @@ def _check_board_wait(short_uuid: str, want: list | None = None) -> None:
         raise HTTPException(status_code=409, detail=provisioner.pause_text(wait) + " — пересоздай канал после паузы")
 
 
+async def _check_place() -> None:
+    """Канал снять можно, а завести негде: не отвечает ни одна нода → 502, рабочий канал не трогаем."""
+    try:
+        await provisioner._pick_agent()
+    except RuntimeError as error:
+        raise HTTPException(status_code=502, detail=str(error))
+
+
 def _check_listed(su: str) -> None:
     """Канал есть в списке морды и его можно пересоздать: заведён или не завёлся и ждёт
     (store.down). Нет — 404; на паузе — 409: юзеру он сейчас не положен."""
@@ -469,8 +482,10 @@ async def _reprovision(su: str) -> bool:
                     reconcile.mark_down(su, provisioner.Deferred(wait))
                 return False
             print(f"[admin] {su}: пересоздаю канал", flush=True)
+            if alive and provisioner.chosen(su):
+                await provisioner._pick_agent()
             if alive or nodes.bound(su) is not None:
-                await provisioner.deprovision(su)
+                await provisioner.deprovision(su, leave=True)
             # с этой строки канала нет, но он в списке — даже если панель прямо сейчас перезапустят
             reconcile.mark_down(su, RuntimeError("пересоздание прервалось"))
             try:
@@ -587,6 +602,8 @@ async def admin_channel_reprovision(short_uuid: str, request: Request):
     if not _admin_ok(request):
         return Response(status_code=404)
     _check_listed(short_uuid)
+    if short_uuid in store.keys():
+        await _check_place()
     if short_uuid not in _REPROVISIONING:
         if short_uuid in store.keys():
             _check_board_wait(short_uuid)
@@ -643,6 +660,8 @@ async def admin_channel_carriers(short_uuid: str, request: Request):
     except ValueError:
         raise HTTPException(status_code=400, detail="тело — JSON")
     own = None if isinstance(body, dict) and body.get("carriers") is None else _carriers_body(body, empty_ok=True)
+    if short_uuid in store.keys() and own != []:  # выключить все носители можно и на молчащей ноде
+        await _check_place()
     if short_uuid in _REPROVISIONING:
         raise HTTPException(status_code=409, detail="канал уже пересоздаётся — дождись")
     if short_uuid in store.keys():  # канала и так нет — беречь нечего, пусть ждёт доску
@@ -653,6 +672,41 @@ async def admin_channel_carriers(short_uuid: str, request: Request):
     _REPROVISIONING.add(short_uuid)
     _spawn(_reprovision(short_uuid), f"{short_uuid}: не пересоздался")
     return {"ok": True, "carriers": settings.carriers_for(short_uuid), "own": own, "busy": reconcile.LOCK.locked()}
+
+
+@app.put(ADMIN_PREFIX + "/channels/{short_uuid}/node")
+async def admin_channel_node(short_uuid: str, request: Request):
+    """Перенести канал на другую ноду: {node: id}. Доска, документ, комнаты и ключ едут с ним, поэтому
+    без direct не меняется и ссылка. Не встал на новой — остаётся на прежней."""
+    if not _admin_ok(request):
+        return Response(status_code=404)
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="тело — JSON")
+    nid = body.get("node") if isinstance(body, dict) else None
+    node = nodes.get(nid) if type(nid) is int else None
+    if node is None:
+        raise HTTPException(status_code=404, detail="нет такой ноды")
+    _check_listed(short_uuid)
+    was = nodes.bound(short_uuid)
+    if store.get(short_uuid) is None or was is None:
+        raise HTTPException(status_code=409, detail="канал сейчас не на ноде — переносить нечего")
+    if was == node.id:
+        raise HTTPException(status_code=409, detail=f"канал и так на ноде {node.name}")
+    if short_uuid in _REPROVISIONING:
+        raise HTTPException(status_code=409, detail="канал пересоздаётся — дождись")
+    if reconcile.LOCK.locked():
+        raise HTTPException(status_code=409, detail="идёт сверка — повтори, когда закончится")
+    async with reconcile.LOCK:
+        try:
+            await reconcile.move(short_uuid, node.id)
+        except provisioner.Stale as stale:
+            raise HTTPException(status_code=409, detail=f"{stale} — пересоздай канал")
+        except Exception as error:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=str(error) or type(error).__name__)
+    print(f"[admin] {short_uuid}: канал перенесён на {node.name}", flush=True)
+    return {"ok": True, "node": node.name}
 
 
 @app.post(ADMIN_PREFIX + "/reconcile")

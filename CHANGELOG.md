@@ -1,5 +1,29 @@
 # Изменения
 
+## 1.3.1 — 2026-12-30
+
+Обновить нужно только Supwave — командой из [README](https://github.com/QJEqq/supwave#обновление). Ядро и
+приложение те же, что в 1.1.0.
+
+- **Ноду можно удалить вместе с каналами, даже если она уже не отвечает.** Каналы сами переедут на
+  остальные ноды с теми же досками, документами и ключами — ссылки у юзеров не меняются. Другой ноды
+  нет — подождут, пока её добавишь. Раньше такая нода не удалялась: сначала сними каналы, а снять их
+  было нечем.
+- **Канал можно перенести на другую ноду**: нажми на его ноду в «Каналах». Связь прервётся на
+  несколько секунд; не встал на новой — вернётся на прежнюю.
+- «Пересоздать» и смена носителей работают, и когда нода канала не отвечает: новый канал встанет на
+  другую.
+- Нода молчала, а потом ожила — Supwave снимет с неё каналы, которые за это время переехали. Заодно
+  снимутся и те, что остались на нодах от прежних версий.
+
+---
+
+A node can now be removed together with its channels, even when it no longer answers: the channels move to
+the other nodes with the same boards, documents and keys, so users keep their links. With no other node they
+wait for a new one. A single channel can be moved too: click its node in the channel list. Re-creating a
+channel now works when its node is silent, and a node that comes back is cleared of the channels that have
+left it. Update only Supwave.
+
 ## 1.3.0 — 2026-12-30
 
 Обновить нужно только Supwave — командой из [README](https://github.com/QJEqq/supwave#обновление). Ядро и

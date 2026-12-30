@@ -14,7 +14,7 @@ import re
 
 import httpx
 
-VERSION = "1.3.0"  # меняется с каждым выпуском: метку v… release.yml сверяет с этой строкой
+VERSION = "1.3.1"  # меняется с каждым выпуском: метку v… release.yml сверяет с этой строкой
 LATEST = "https://github.com/QJEqq/supwave/releases/latest"  # ведёт на …/releases/tag/v1.3.0
 ON = os.getenv("UPDATE_CHECK", "on").strip().lower() not in ("off", "0", "no", "false")
 EVERY = 3600  # с

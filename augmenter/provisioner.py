@@ -190,9 +190,10 @@ class Stale(RuntimeError):
     """Прежним канал с паузы не вернуть (в тексте — почему): его надо завести заново."""
 
 
-async def resume(short_uuid: str, link: str) -> str:
-    """Вернуть канал с паузы: link — его ссылка до неё. Ключ и носители те же, поэтому и
-    ссылка выйдет та же — новую телефону ждать не нужно. → ссылка."""
+async def resume(short_uuid: str, link: str, nid: int | None = None) -> str:
+    """Поставить на ноду канал, который уже был: с паузы или с другой ноды; link — его ссылка.
+    Ключ и носители те же, поэтому (без direct) и ссылка выйдет та же — новую телефону ждать не
+    нужно. nid — на какую ноду, None — на самую свободную. → ссылка."""
     if STUB:
         return link
     channel = _channel(short_uuid)
@@ -219,16 +220,21 @@ async def resume(short_uuid: str, link: str) -> str:
     prios = {"direct": _priorities()["direct"]} if DIRECT else {}
     prios.update((t["type"], t["priority"]) for t in was
                  if isinstance(t.get("priority"), int) and (DIRECT or t["type"] != "direct"))
-    agent, host, where = await _place(channel, nodes.bound(short_uuid))
+    home = nodes.bound(short_uuid)
+    agent, host, where = await _place(channel, nid or home)
+    if agent is not None and home not in (None, agent.id):
+        await off_node(short_uuid, leave=True)
+        nodes.bind(short_uuid, nodes.NOWHERE)  # сорвётся дальше — сверка поставит канал на любую ноду
     link = await _start(short_uuid, agent, host, cfg["secret"], transports, prios, cookies)
-    print(f"[provision] {short_uuid}: канал {channel} = {'+'.join(url) or 'direct'} — вернулся с паузы, {where}", flush=True)
+    print(f"[provision] {short_uuid}: канал {channel} = {'+'.join(url) or 'direct'} — прежний, {where}", flush=True)
     return link
 
 
-async def deprovision(short_uuid: str) -> None:
+async def deprovision(short_uuid: str, leave: bool = False) -> None:
     """Снять канал насовсем: с ноды — сейчас, а доску и документ с его аккаунта удалит уборка
-    (cleanup). Нода не ответила — исключение, и всё остаётся за каналом: можно повторить."""
-    await off_node(short_uuid)
+    (cleanup). Нода не ответила — исключение, и всё остаётся за каналом: можно повторить.
+    leave — см. off_node()."""
+    await off_node(short_uuid, leave)
     aid = accounts.bound_acc(short_uuid)
     if aid is not None:
         cleanup.add_link(store.last_link(short_uuid), aid)
@@ -236,17 +242,28 @@ async def deprovision(short_uuid: str) -> None:
         accounts.unbind(short_uuid)
 
 
-async def off_node(short_uuid: str) -> None:
+async def off_node(short_uuid: str, leave: bool = False) -> None:
     """Снять канал с ноды. Доска, документ и место на аккаунте остаются за ним — так канал и
-    ставится на паузу, а resume() его вернёт."""
+    ставится на паузу, а resume() его вернёт. leave — канал нужен на другой ноде: эта молчит —
+    не ждём её, а снимет его сверка, когда нода ответит (reconcile._sweep). С убранной из панели
+    — так же."""
     if STUB:
         return
     channel = _channel(short_uuid)
     nid = nodes.bound(short_uuid)
     if nid is not None:  # канал живёт на ноде-агенте (ofnode)
-        node = nodes.get(nid)
-        if node is not None:  # ноду уже убрали из аугментера — снимать негде
-            await nodeapi.remove(node, channel)
+        node = nodes.get(nid, removed=True)
+        if node is not None:
+            leave = leave or bool(node.removed)
+            try:
+                if leave:
+                    await nodeapi.health(node)  # молчащую ждём 5 с, а не 30
+                await nodeapi.remove(node, channel)
+            except nodeapi.NodeError as error:
+                if not leave:
+                    raise
+                nodes.set_stray(nid, True)
+                print(f"[provision] {short_uuid}: {error} — сниму с неё канал, когда ответит", flush=True)
         nodes.unbind(short_uuid)
         return
     if NODES:  # старый путь: канал заведён по SSH через node-install.sh

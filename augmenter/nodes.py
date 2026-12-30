@@ -5,6 +5,9 @@
 с SECRET_KEY внутри; на ноде `docker compose up -d` — и аугментер ходит к ней по
 HTTPS (nodeapi.py) вместо SSH. Канал помнит, на какой ноде он живёт
 (channel_nodes), чтобы снять его там же.
+
+Ноду убрали из панели — её каналы переедут на другие (reconcile._rehome). Если на ней самой
+осталось что-то наше (она молчала), строка в базе живёт дальше: ответит — снимем (reconcile._sweep).
 """
 from __future__ import annotations
 
@@ -38,15 +41,23 @@ _conn.execute(
         token      TEXT NOT NULL,
         cert       TEXT NOT NULL,
         secret_key TEXT NOT NULL,
-        created    INTEGER NOT NULL
+        created    INTEGER NOT NULL,
+        removed    INTEGER NOT NULL DEFAULT 0,  -- когда ноду убрали из панели; 0 — нода в деле
+        stray      INTEGER NOT NULL DEFAULT 0   -- 1 — нода молчала, и ушедшие каналы с неё ещё не сняты
     )
     """
 )
+_have = {r[1] for r in _conn.execute("PRAGMA table_info(nodes)")}
+for _col in ("removed", "stray"):  # база до 1.3.1
+    if _col not in _have:
+        _conn.execute(f"ALTER TABLE nodes ADD COLUMN {_col} INTEGER NOT NULL DEFAULT 0")
 _conn.execute(
     "CREATE TABLE IF NOT EXISTS channel_nodes "
     "(short_uuid TEXT PRIMARY KEY, node_id INTEGER NOT NULL)"
 )
 _conn.commit()
+
+NOWHERE = 0  # привязка канала, который снят с одной ноды и ещё не встал на другую (id нод — с 1)
 
 
 @dataclass
@@ -59,9 +70,11 @@ class Node:
     cert: str
     secret_key: str
     created: int
+    removed: int
+    stray: int
 
 
-_COLS = "id, name, address, port, token, cert, secret_key, created"
+_COLS = "id, name, address, port, token, cert, secret_key, created, removed, stray"
 # хост или IPv4 без схемы и порта — то, что уйдёт и в URL API, и в ссылку (direct)
 _ADDR = re.compile(r"[A-Za-z0-9.-]{1,253}")
 
@@ -87,25 +100,37 @@ def create(name: str, address: str, port: int = 2223) -> Node:
     return get(node_id)
 
 
-def _row(r) -> Node:
-    return Node(*r)
-
-
-def get(node_id: int) -> Node | None:
+def get(node_id: int, removed: bool = False) -> Node | None:
+    """removed — и среди тех, что из панели уже убрали."""
     with _lock:
-        r = _conn.execute(f"SELECT {_COLS} FROM nodes WHERE id=?", (node_id,)).fetchone()
-    return _row(r) if r else None
+        r = _conn.execute(f"SELECT {_COLS} FROM nodes WHERE id=? AND (removed=0 OR ?)", (node_id, removed)).fetchone()
+    return Node(*r) if r else None
 
 
 def all() -> list[Node]:  # noqa: A001 — как accounts.all()
     with _lock:
-        rows = _conn.execute(f"SELECT {_COLS} FROM nodes ORDER BY id").fetchall()
-    return [_row(r) for r in rows]
+        rows = _conn.execute(f"SELECT {_COLS} FROM nodes WHERE removed=0 ORDER BY id").fetchall()
+    return [Node(*r) for r in rows]
+
+
+def removed() -> list[Node]:
+    """Убранные из панели, с которых снято ещё не всё."""
+    with _lock:
+        rows = _conn.execute(f"SELECT {_COLS} FROM nodes WHERE removed>0 ORDER BY id").fetchall()
+    return [Node(*r) for r in rows]
 
 
 def remove(node_id: int) -> None:
+    """Убрать ноду из панели. Совсем её забудет сверка, когда снимать с неё станет нечего."""
     with _lock:
-        _conn.execute("DELETE FROM nodes WHERE id=?", (node_id,))
+        _conn.execute("UPDATE nodes SET removed=? WHERE id=? AND removed=0", (int(time.time()), node_id))
+        _conn.commit()
+
+
+def forget(node_id: int) -> None:
+    """Стереть убранную ноду: снимать с неё больше нечего."""
+    with _lock:
+        _conn.execute("DELETE FROM nodes WHERE id=? AND removed>0", (node_id,))
         _conn.commit()
 
 
@@ -129,6 +154,36 @@ def unbind(short_uuid: str) -> None:
     with _lock:
         _conn.execute("DELETE FROM channel_nodes WHERE short_uuid=?", (short_uuid,))
         _conn.commit()
+
+
+def set_stray(node_id: int, stray: bool) -> None:
+    with _lock:
+        _conn.execute("UPDATE nodes SET stray=? WHERE id=?", (int(stray), node_id))
+        _conn.commit()
+
+
+def bindings() -> dict[str, int]:
+    """Все привязки: {shortUuid: нода}."""
+    with _lock:
+        return dict(_conn.execute("SELECT short_uuid, node_id FROM channel_nodes").fetchall())
+
+
+def homeless() -> list[str]:
+    """Каналы без ноды: её убрали из панели или перенос сорвался на полпути."""
+    with _lock:
+        rows = _conn.execute("SELECT short_uuid FROM channel_nodes WHERE node_id NOT IN "
+                             "(SELECT id FROM nodes WHERE removed=0) ORDER BY short_uuid").fetchall()
+    return [r[0] for r in rows]
+
+
+def release(node_id: int) -> int:
+    """Убранная нода молчит: её каналы переезжают, не дожидаясь, пока она их отпустит. → сколько их."""
+    with _lock:
+        n = _conn.execute("UPDATE channel_nodes SET node_id=? WHERE node_id=?", (NOWHERE, node_id)).rowcount
+        if n:
+            _conn.execute("UPDATE nodes SET stray=1 WHERE id=?", (node_id,))
+        _conn.commit()
+    return n
 
 
 def load() -> dict[int, int]:

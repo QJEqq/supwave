@@ -472,7 +472,7 @@ function confirmBox(title, text, ok, danger) {
     const d = $('#dlg');
     let answered = false;
     const done = (v) => { answered = true; d.close(); resolve(v); };
-    openDialog(title, el('p', { class: 'ink2', style: 'margin:0' }, text), [
+    openDialog(title, [text].flat().map((t, i) => el('p', { class: 'ink2', style: i ? 'margin:10px 0 0' : 'margin:0' }, t)), [
       el('button', { class: 'btn', type: 'button', onclick: () => done(false) }, 'Отмена'),
       el('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), type: 'button', onclick: () => done(true) }, ok),
     ]);
@@ -676,8 +676,8 @@ function renderNodes() {
         el('thead', {}, el('tr', {}, ['Нода', 'Адрес', 'Связь', 'Агент', 'Ядро', 'Каналов', ''].map((t) => el('th', { scope: 'col' }, t)))),
         el('tbody', {}, S.nodes.map((n) => {
           const comp = el('button', { class: 'btn small', type: 'button', onclick: () => showCompose(n) }, 'compose');
-          const del = el('button', { class: 'btn small danger', type: 'button', disabled: n.channels > 0,
-            title: n.channels > 0 ? 'На ноде есть каналы — удалить нельзя' : 'Убрать ноду из {{BRAND}}', onclick: () => deleteNode(n) }, 'удалить');
+          const del = el('button', { class: 'btn small danger', type: 'button',
+            title: 'Убрать ноду из {{BRAND}}' + (n.channels ? ' — её каналы переедут на другие' : ''), onclick: () => deleteNode(n) }, 'удалить');
           const onNode = n.connected && n.channels_on_node !== n.channels
             ? pill('на ноде ' + n.channels_on_node, 'muted', 'каналов на самой ноде — не столько, сколько у {{BRAND}}') : '';
           return el('tr', {},
@@ -746,10 +746,22 @@ function composeDialog(n, compose) {
     notes,
   ], [el('button', { class: 'btn', type: 'button', onclick: () => $('#dlg').close() }, 'Готово')]);
 }
+// Молчащая нода может быть жива, а её каналы — работать: на двух нодах сразу канал не живёт.
+const twice = (n) => 'Нода «' + n.name + '» не отвечает. Если сам сервер работает, погаси на нём контейнер: docker compose down. ' +
+  'Иначе канал окажется сразу на двух нодах, и связь будет рваться.';
+const linkStays = () => (S.summary && S.summary.direct ? 'В ссылке есть адрес ноды, поэтому у юзера она сменится со следующим обновлением подписки.' : 'Ссылка у юзера останется прежней.');
 async function deleteNode(n) {
-  if (!(await confirmBox('Убрать ноду «' + n.name + '»?', '{{BRAND}} забудет ноду и её ключ. Контейнер на самой ноде останется — его гасить руками: docker compose down.', 'Убрать', true))) return;
-  try { await call('DELETE', BASE + '/nodes/' + n.id); toast('Нода «' + n.name + '» убрана', 'good'); await refresh(); }
-  catch (e) { fail(e); }
+  const other = S.nodes.some((x) => x.id !== n.id && x.connected);
+  const text = !n.channels ? ['{{BRAND}} забудет ноду. Контейнер на ней самой останется — погаси его руками: docker compose down.']
+    : ['Её каналы (' + n.channels + ') ' + (other ? 'переедут на другие ноды' : 'подождут: других нод на связи нет. Появится новая — переедут на неё') +
+        ' вместе с досками, документами и ключами. ' + linkStays(),
+      n.connected ? 'Контейнер на самой ноде останется. Погаси его, когда каналы переедут: docker compose down.' : twice(n)];
+  if (!(await confirmBox('Убрать ноду «' + n.name + '»?', text, 'Убрать', true))) return;
+  try {
+    const r = await call('DELETE', BASE + '/nodes/' + n.id);
+    toast('Нода «' + n.name + '» убрана' + (r.channels ? '. Каналов без ноды: ' + r.channels + (other ? ' — переезжают' : ' — ждут новую') : ''), 'good');
+    await refresh();
+  } catch (e) { fail(e); }
 }
 
 // ---- каналы ------------------------------------------------------------------
@@ -764,9 +776,10 @@ function stateCell(c) {
     running: c.restarts ? 'работает; перезапусков: ' + c.restarts : 'работает',
     restarting: 'перезапускается (' + c.restarts + ')' + (c.last_exit ? ': ' + c.last_exit : ''),
     stopped: 'остановлен', missing: 'канал есть в складе, но не на ноде — пересоздай',
-    unknown: 'нода не ответила',
+    unknown: 'нода не ответила — подожди её или перенеси канал на другую: нажми на ноду',
+    moving: 'Его ноду убрали. {{BRAND}} поставит канал на другую сам — сейчас или на ближайшей сверке, как только хоть одна ответит. ' + linkStays(),
   }[c.state] || 'не на ноде-агенте';
-  return s3(c.status, why);
+  return s3(c.status, why, c.state === 'moving' ? 'ждёт ноду' : '');
 }
 const OLD_AGENT = 'агент ноды без статистики — обнови образ ноды: docker compose pull && docker compose up -d';
 function carriersTitle(st) {
@@ -912,7 +925,7 @@ function renderChannels() {
   const f = S.chf;
   ui.hint.textContent = 'Канал заводится сам на сверке каждому юзеру из нужного сквада. Снять доступ — в Remnawave (отключить, дать истечь или убрать из сквада): на ближайшей сверке канал встанет на паузу, а вернёшь доступ — вернётся с той же ссылкой. Поиск — по имени юзера в Remnawave, shortUuid, каналу, ноде и аккаунту.' +
     ' «Доска»: «жива» — ядро канала сидит на ней (или она пускает гостей); «не на связи» — ядро к ней не подключено; «удалена» — Яндекс удалил её: канал на ней не работает, пересоздай его.' +
-    ' «Без носителей» — openflux у юзера сейчас нет: причина — кнопка «почему», выбрать другие носители — в столбце «Носители».';
+    ' «Без носителей» — openflux у юзера сейчас нет: причина — кнопка «почему», выбрать другие носители — в столбце «Носители». Перенести канал на другую ноду — в столбце «Нода».';
   fillSelect(ui.sel.status, STATUS_OPTS, 'status');
   fillSelect(ui.sel.node, [['', 'нода: все'], ...distinct(all.map((c) => c.node)).map((n) => [n, n])], 'node');
   fillSelect(ui.sel.account, [['', 'аккаунт: все'], ...distinct(all.map((c) => c.account)).map((a) => [a, a])], 'account');
@@ -948,7 +961,7 @@ function channelRow(c) {
   return el('tr', {},
     el('td', {}, el('div', { class: 'who' }, c.user ? el('b', {}, c.user) : '', pill(c.short_uuid, 'c1 mono'))),
     el('td', {}, pill(c.channel, 'c2 mono')),
-    el('td', {}, c.node ? pill(c.node, 'c3') : pill('—', 'muted')),
+    el('td', {}, nodeCell(c, busy)),
     el('td', {}, c.account ? pill(c.account, 'c4') : pill(c.down || c.paused ? '—' : 'общий из env', 'muted')),
     el('td', {}, carriersCell(c, busy)),
     el('td', {}, boardCell(c)),
@@ -959,6 +972,45 @@ function channelRow(c) {
     el('td', {}, signinCell(c)),
     el('td', {}, coreUseCell(c)),
     el('td', { class: 'actions' }, el('div', { class: 'acts' }, acts)));
+}
+function nodeCell(c, busy) {
+  if (!c.node) return pill('—', 'muted');
+  if (c.down || c.paused) return pill(c.node, 'c3');
+  return el('button', { class: 'pill c3', type: 'button', disabled: busy, title: 'Нажми — перенести канал на другую ноду',
+    'aria-label': 'Нода канала ' + c.short_uuid + ': ' + c.node + '. Перенести на другую', onclick: () => moveChannel(c) },
+    c.node, el('span', { 'aria-hidden': 'true' }, '✎'));
+}
+function moveChannel(c) {
+  const all = S.nodes || [];
+  const from = all.find((n) => n.id === c.node_id);
+  const to = all.filter((n) => n.id !== c.node_id).sort((a, b) => b.connected - a.connected || a.channels - b.channels);
+  const best = to.find((n) => n.connected);
+  const err = el('div', { class: 'err', role: 'alert', hidden: true });
+  const go = el('button', { class: 'btn primary', type: 'button', disabled: !best }, 'Перенести');
+  const list = el('div', {}, to.map((n) => el('label', { class: 'check', style: 'flex-wrap:wrap' },
+    el('input', { type: 'radio', name: 'move-to', value: n.id, checked: n === best, disabled: !n.connected }),
+    pill(n.name, 'c3'), s3(n.status, nodeTitle(n)), el('span', { class: 'muted' }, 'каналов: ' + n.channels))));
+  go.addEventListener('click', async () => {
+    const node = to.find((n) => n.id === Number(list.querySelector('input:checked').value));
+    err.hidden = true; go.disabled = true; go.textContent = 'Переношу…';
+    try {
+      await call('PUT', BASE + '/channels/' + encodeURIComponent(c.short_uuid) + '/node', { node: node.id });
+    } catch (e) {
+      if (e instanceof AuthError) return fail(e);
+      err.textContent = e.message; err.hidden = false; go.disabled = false; go.textContent = 'Перенести';
+      return;
+    }
+    if (go.isConnected) $('#dlg').close();
+    toast('Канал ' + (c.user || c.short_uuid) + ' переехал на «' + node.name + '»', 'good');
+    await Promise.all([loadChannels(), loadNodes()]).catch(fail);
+  });
+  openDialog('Перенести канал ' + (c.user || c.short_uuid) + ' на другую ноду', [
+    err,
+    el('p', { class: 'hint', style: 'margin-top:0' }, 'Сейчас на ноде «' + c.node + '». Доска, документ, комнаты и ключ переедут вместе с каналом' +
+      (from && !from.connected ? '. ' : ', связь прервётся на несколько секунд. ') + linkStays()),
+    to.length ? list : el('div', { class: 'empty' }, 'Других нод нет. Добавь ноду на вкладке «Ноды».'),
+    from && !from.connected && best ? el('p', { class: 'note' }, twice(from)) : ''],
+    [el('button', { class: 'btn', type: 'button', onclick: () => $('#dlg').close() }, 'Отмена'), go]);
 }
 // Пересоздать разом каналы с удалённой доской: очередь идёт на сервере, по одному каналу.
 function redoControl(all) {
@@ -1034,8 +1086,9 @@ async function reprovision(c) {
   const ok = c.down || await confirmBox('Пересоздать канал ' + (c.user ? c.user + ' (' + c.short_uuid + ')' : c.short_uuid) + '?',
     'Канал снимется с ноды и заведётся заново: новые доска, документ и комнаты, новый ключ. У юзера сменится ссылка — подтянется со следующим обновлением подписки. Прежние доска и документ удалятся с аккаунта.', 'Пересоздать');
   if (!ok) return;
+  S.busy.add(c.short_uuid); renderChannels();  // если ноды молчат, ответа ждать несколько секунд
   try { await call('POST', BASE + '/channels/' + encodeURIComponent(c.short_uuid) + '/reprovision'); }
-  catch (e) { return fail(e); }
+  catch (e) { S.busy.delete(c.short_uuid); renderChannels(); return fail(e); }
   toast((c.down ? 'Завожу канал ' : 'Пересоздаю канал ') + c.short_uuid, 'good');
   await watchBusy(c.short_uuid);
 }

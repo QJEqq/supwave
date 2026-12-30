@@ -10,12 +10,16 @@
 ним. Стал eligible снова — тот же канал возвращается, и телефон едет по прежней ссылке. Не
 вернулся за pause_keep («Настройки») — канал снимается насовсем, с доской и документом.
 
+Ноду убрали из панели — её каналы сверка так же, прежними, ставит на другие (_rehome). Канал ушёл
+с ноды, пока та молчала, — она снимет его, когда нода ответит (_sweep).
+
 RECONCILE_MODE:  off (по умолчанию, безопасно) | dryrun (только печать) | on
 """
 from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 
 import nodeapi
@@ -30,9 +34,11 @@ MODE = os.getenv("RECONCILE_MODE", "off")
 INTERVAL = int(os.getenv("RECONCILE_INTERVAL", "600"))  # секунд между проверками
 RETRY_MAX = 6 * 3600  # канал, чьи носители не создаются, пробуем всё реже, но не реже раза в это время, с
 GONE_KEEP = 86400  # канал юзера, которого в Remnawave больше нет, храним не дольше, с
-# Вернувшийся с паузы канал проверяем через столько, с: комнаты его носителей за это время
-# могли закрыться. Меньше получаса нельзя: столько нода ждёт сама, когда cups ей отказал.
+# Вернувшийся с паузы или переехавший канал проверяем через столько, с: комнаты его носителей
+# за это время могли закрыться. Меньше получаса нельзя: столько нода ждёт сама, когда cups ей отказал.
 RESUME_CHECK = 2400
+REMOVED_KEEP = 30 * 86400  # столько ждём ответа убранной из панели ноды, чтобы снять с неё каналы, с
+_OURS = re.compile(r"u[0-9a-f]{16}")  # имя канала на ноде, как у provisioner._channel
 
 # Одна сверка или перезаведение канала за раз: фоновый цикл, «Сверить сейчас» и
 # «Пересоздать» из веб-морды не должны заводить один и тот же канал параллельно.
@@ -42,7 +48,7 @@ LOCK = asyncio.Lock()
 # paused и resumed — сколько каналов встало на паузу и вернулось с неё.
 STATE: dict = {"running": False, "started": None, "finished": None, "error": None, "note": None,
                "added": 0, "removed": 0, "failed": 0, "deferred": 0, "paused": 0, "resumed": 0}
-_RESUMED: dict[str, float] = {}  # вернулись с паузы и ещё не проверены: {shortUuid: когда}
+_RESUMED: dict[str, float] = {}  # вернулись или переехали и ещё не проверены: {shortUuid: когда}
 
 
 def mark_down(su: str, error: Exception) -> None:
@@ -139,22 +145,107 @@ async def _pause(su: str, why: str, rec: dict | None) -> None:
         store.set_paused(su, why, "")
 
 
-async def _resume(su: str, link: str) -> None:
-    """Юзеру канал снова положен: вернуть прежний, а если его не вернуть — убрать, чтобы
-    сверка завела новый."""
+async def _resume(su: str, link: str, nid: int | None = None) -> bool:
+    """Поставить на ноду прежний канал — с паузы или оставшийся без ноды, а если его не вернуть —
+    убрать, чтобы сверка завела новый. → вернулся ли прежний."""
     try:
-        store.put(su, await provisioner.resume(su, link))
+        store.put(su, await provisioner.resume(su, link, nid))
         _RESUMED[su] = time.time()
-        STATE["resumed"] += 1
-        print(f"[reconcile] с паузы {su}", flush=True)
+        return True
     except provisioner.Stale as stale:
-        print(f"[reconcile] {su}: прежний канал с паузы не вернуть ({stale}) — завожу заново", flush=True)
+        print(f"[reconcile] {su}: прежний канал не вернуть ({stale}) — завожу заново", flush=True)
         await drop(su)
+        mark_down(su, stale)  # пока сверка не завела новый, он виден в списке
+        return False
+
+
+async def _rehome(desired: set[str]) -> None:
+    """Каналы, чью ноду убрали из панели, — на другие ноды, самые свободные из тех, что отвечают.
+    Канал снимается с прежней прямо перед переездом. Не отвечает ни одна — остаётся как есть."""
+    gone, agents = nodes.removed(), nodes.all()
+    homeless = [su for su in nodes.homeless() if su in desired and store.get(su)]
+    if not homeless and not gone:
+        return
+    said = await asyncio.gather(*(nodeapi.health(n) for n in gone + agents), return_exceptions=True)
+    live = [n for n, h in zip(gone + agents, said) if not isinstance(h, Exception)]
+    for n in gone:
+        if n not in live and nodes.release(n.id):
+            print(f"[nodes] {n.name} не отвечает — сниму с неё каналы, если ответит", flush=True)
+    live = [n for n in live if not n.removed]
+    if homeless and not live:
+        print(f"[reconcile] каналов без ноды: {len(homeless)}, а поставить их некуда: нет ноды, которая отвечает", flush=True)
+        return
+    for su in homeless:
+        load = nodes.load()
+        for node in sorted(live, key=lambda n: (load.get(n.id, 0), n.id)):  # не встал на одной — на следующую
+            try:
+                if await _resume(su, store.get(su), node.id):
+                    print(f"[reconcile] {su} переехал на {node.name}", flush=True)
+                break
+            except Exception as error:  # noqa: BLE001 — один канал не должен останавливать остальные
+                print(f"[reconcile] {su} не встал на {node.name}: {error}", flush=True)
+        else:
+            STATE["failed"] += 1
+
+
+async def _sweep() -> None:
+    """Снять с нод наши каналы, которые за ними больше не числятся: канал переехал или
+    пересоздан, пока нода молчала. Останься он на обеих, два выхода рвали бы друг другу связь.
+    Канал, которому ехать пока некуда, работает где был. Убранную ноду, с которой снято всё,
+    забываем."""
+    where, homeless = nodes.bindings(), nodes.homeless()
+    keep = {provisioner._channel(su) for su in store.keys() if su not in where or su in homeless}
+    agents = nodes.all() + nodes.removed()
+    said = await asyncio.gather(*(nodeapi.channels(n, timeout=5) for n in agents), return_exceptions=True)
+    for n, there in zip(agents, said):
+        here = {provisioner._channel(su) for su, nid in where.items() if nid == n.id}
+        if isinstance(there, Exception):  # молчит — спросим на следующей сверке
+            if n.removed and not here and (not n.stray or time.time() - n.removed > REMOVED_KEEP):
+                nodes.forget(n.id)
+            continue
+        ours = {c["channel"] for c in there if _OURS.fullmatch(c["channel"])}
+        extra = sorted(ours - here - keep)
+        try:
+            for ch in extra:
+                await nodeapi.remove(n, ch)
+        except nodeapi.NodeError as error:
+            print(f"[nodes] {error}", flush=True)
+            continue
+        if extra:
+            print(f"[nodes] {n.name}: снял каналы, которые за ней больше не числятся: {', '.join(extra)}", flush=True)
+        if ours & (keep - here):
+            continue
+        if n.stray:
+            nodes.set_stray(n.id, False)
+        if n.removed and not here:
+            nodes.forget(n.id)
+
+
+async def rehome() -> None:
+    """Ноду убрали из панели — перенести её каналы сразу, не дожидаясь сверки (и когда она выключена)."""
+    async with LOCK:
+        await _rehome(store.keys())
+        await _sweep()
+
+
+async def move(su: str, nid: int) -> None:
+    """Перенести живой канал на ноду nid. Не встал на ней — вернуть туда, где был, и сказать почему."""
+    link, was = store.get(su), nodes.bound(su)
+    try:
+        store.put(su, await provisioner.resume(su, link, nid))
+    except Exception:
+        if nodes.bound(su) != was:  # с прежней уже снят
+            try:
+                store.put(su, await provisioner.resume(su, link, was))
+            except Exception as error:  # noqa: BLE001
+                print(f"[reconcile] {su}: и на прежнюю ноду не вернулся ({error}) — поставит сверка", flush=True)
+        raise
+    _RESUMED[su] = time.time()
 
 
 async def _check_resumed() -> None:
-    """Канал, у которого после паузы так и не поднялся ни один носитель, — снять, чтобы
-    сверка завела новый."""
+    """Канал, у которого после паузы или переезда так и не поднялся ни один носитель, — снять,
+    чтобы сверка завела новый."""
     for su, at in list(_RESUMED.items()):
         if time.time() - at < RESUME_CHECK:
             continue
@@ -169,9 +260,9 @@ async def _check_resumed() -> None:
             if up is False and provisioner.board_wait(su):
                 continue  # новой доски сейчас не будет — подождём паузу аккаунтов
         if up is False:
-            print(f"[reconcile] {su}: после паузы не поднялся ни один носитель — завожу заново", flush=True)
+            print(f"[reconcile] {su}: после возврата не поднялся ни один носитель — завожу заново", flush=True)
             await drop(su)
-            mark_down(su, RuntimeError("после паузы не поднялся ни один носитель"))
+            mark_down(su, RuntimeError("после возврата не поднялся ни один носитель"))
         del _RESUMED[su]
 
 
@@ -216,15 +307,19 @@ async def _reconcile(force: bool) -> None:
             print(f"[reconcile] ошибка снятия {su}: {error}", flush=True)
     for su in paused.keys() & desired:
         try:
-            await _resume(su, paused[su]["link"])
+            if await _resume(su, paused[su]["link"]):
+                STATE["resumed"] += 1
+                print(f"[reconcile] с паузы {su}", flush=True)
         except Exception as error:  # noqa: BLE001
             STATE["failed"] += 1
             store.set_paused(su, "", str(error) or type(error).__name__)
             print(f"[reconcile] {su} не вернулся с паузы: {error}", flush=True)
     try:
+        await _rehome(desired)
+        await _sweep()
         await _check_resumed()
     except Exception as error:  # noqa: BLE001
-        print(f"[reconcile] проверка вернувшихся с паузы: {error}", flush=True)
+        print(f"[reconcile] каналы на нодах: {error}", flush=True)
 
     why_wait, down = "", store.down()
     for su in desired - store.keys() - store.paused().keys():
